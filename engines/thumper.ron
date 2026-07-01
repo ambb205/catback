@@ -1,0 +1,59 @@
+// Thumper — 500cc single-cylinder bring-up engine.
+// Angle convention: cycle degrees in [0, 720), 0 = firing TDC.
+// Power 0–180, exhaust ~130–380, intake ~340–600, compression to 720.
+EngineConfig(
+    name: "THUMPER 500 // 0.5L SINGLE",
+    mechanism: CrankSlider((
+        bore_mm: 94.0,
+        stroke_mm: 72.0,
+        rod_mm: 130.0,
+        compression_ratio: 10.0,
+        cylinders: [
+            (fire_deg: 0.0),
+        ],
+    )),
+    crank: (
+        inertia_kgm2: 0.18,
+        friction_constant_nm: 2.5,
+        friction_viscous_nms: 0.028,
+    ),
+    valvetrain: (
+        intake: (
+            diameter_mm: 40.0,
+            max_lift_mm: 9.5,
+            open_deg: 340.0,
+            close_deg: 600.0,
+            cd: 0.65,
+        ),
+        exhaust: (
+            diameter_mm: 34.0,
+            max_lift_mm: 9.0,
+            open_deg: 130.0,
+            close_deg: 380.0,
+            cd: 0.65,
+        ),
+    ),
+    intake: (
+        plenum_volume_l: 1.6,
+        throttle_diameter_mm: 34.0,
+        idle_bleed: 0.009,
+    ),
+    exhaust: (
+        runner_volume_l: 1.2,
+        tailpipe_diameter_mm: 38.0,
+    ),
+    ignition: (
+        timing_deg_btdc: 22.0,
+        burn_duration_deg: 55.0,
+        rev_limit_rpm: 8000.0,
+    ),
+    fuel: (
+        afr: 14.7,
+        lhv_mj_per_kg: 44.0,
+        combustion_efficiency: 0.85,
+    ),
+    starter: (
+        torque_nm: 32.0,
+        max_rpm: 450.0,
+    ),
+)

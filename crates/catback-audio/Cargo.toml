@@ -1,0 +1,8 @@
+[package]
+name = "catback-audio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cpal = "0.18.1"
+rtrb = "0.3.4"
