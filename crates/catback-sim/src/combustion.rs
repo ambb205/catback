@@ -17,12 +17,27 @@ pub struct Combustion {
     q_per_kg: f64,
     rev_limit: f64,
     burns: Vec<Option<Burn>>,
+    /// xorshift64* state; fixed seed keeps runs reproducible.
+    rng: u64,
 }
 
 struct Burn {
     fresh_at_spark: f64,
     x_prev: f64,
+    /// Per-burn energy multiplier (cycle-to-cycle variability).
+    q_mult: f64,
+    /// Per-burn duration (dilute charges burn slower).
+    dur: f64,
 }
+
+/// Charge dilution (residual gas displacing fresh charge) is what drives
+/// cycle-to-cycle variability: stable roar at load, lopey idle, and misfires
+/// on decel — whose unburned charge then pops in the hot exhaust.
+const DILUTION_KNEE: f64 = 0.8;
+const SIGMA_BASE: f64 = 0.03;
+const SIGMA_DILUTION: f64 = 0.4;
+const MISFIRE_FRESH_FRAC: f64 = 0.18;
+const MISFIRE_CHANCE: f64 = 0.4;
 
 impl Combustion {
     pub fn new(ign: &IgnitionConfig, fuel: &FuelConfig, chambers: usize) -> Self {
@@ -32,7 +47,25 @@ impl Combustion {
             q_per_kg: fuel.lhv_mj_per_kg * 1e6 / (1.0 + fuel.afr) * fuel.combustion_efficiency,
             rev_limit: ign.rev_limit_rpm * TAU / 60.0,
             burns: (0..chambers).map(|_| None).collect(),
+            rng: 0x9E37_79B9_7F4A_7C15,
         }
+    }
+
+    pub fn q_per_kg(&self) -> f64 {
+        self.q_per_kg
+    }
+
+    fn rand_unit(&mut self) -> f64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Approximately standard-normal (Irwin–Hall of 4 uniforms).
+    fn gauss(&mut self) -> f64 {
+        let s = self.rand_unit() + self.rand_unit() + self.rand_unit() + self.rand_unit();
+        (s - 2.0) * 1.732
     }
 
     /// Advance chamber `i` from cycle angle `phi_prev` to `phi` (both rad).
@@ -50,21 +83,31 @@ impl Combustion {
             // Fire if the spark angle was crossed during this step.
             let to_spark = wrap(self.spark - phi_prev, CYCLE);
             if to_spark <= dphi {
-                self.burns[i] = Some(Burn {
-                    fresh_at_spark: chamber.fresh,
-                    x_prev: 0.0,
-                });
+                let fresh_frac = (chamber.fresh / chamber.mass).clamp(0.0, 1.0);
+                let dilution = (DILUTION_KNEE - fresh_frac).max(0.0);
+                if fresh_frac < MISFIRE_FRESH_FRAC && self.rand_unit() < MISFIRE_CHANCE {
+                    // Too dilute to light: the charge passes to the exhaust unburned.
+                } else {
+                    let sigma = SIGMA_BASE + SIGMA_DILUTION * dilution;
+                    let q_mult = (1.0 + sigma * self.gauss()).clamp(0.15, 1.2);
+                    self.burns[i] = Some(Burn {
+                        fresh_at_spark: chamber.fresh,
+                        x_prev: 0.0,
+                        q_mult,
+                        dur: self.burn_dur * (1.0 + 1.2 * dilution),
+                    });
+                }
             }
         }
         if let Some(burn) = &mut self.burns[i] {
             let since = wrap(phi - self.spark, CYCLE);
-            if since > self.burn_dur || dphi <= 0.0 {
+            if since > burn.dur || dphi <= 0.0 {
                 self.burns[i] = None;
                 return;
             }
-            let x = wiebe(since / self.burn_dur);
+            let x = wiebe(since / burn.dur);
             let dm = (burn.fresh_at_spark * (x - burn.x_prev)).clamp(0.0, chamber.fresh);
-            chamber.burn_fresh(dm, self.q_per_kg);
+            chamber.burn_fresh(dm, self.q_per_kg * burn.q_mult);
             burn.x_prev = x;
         }
     }

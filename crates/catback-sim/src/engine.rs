@@ -13,6 +13,9 @@ const CHAMBER_COOL_RATE: f64 = 18.0;
 const PLENUM_COOL_RATE: f64 = 4.0;
 const THROTTLE_CD: f64 = 0.75;
 const THROTTLE_SLEW: f64 = 8.0; // fraction per second, smooths input zipper
+/// IAC valve: max extra area as a fraction of the throttle bore, and its slew rate.
+const IAC_MAX_FRAC: f64 = 0.06;
+const IAC_SLEW: f64 = 2.5;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Inputs {
@@ -35,9 +38,10 @@ pub struct Gauges {
 }
 
 struct ExhaustBank {
+    /// One header tube per cylinder in this bank: (chamber index, pipe).
+    primaries: Vec<(usize, gas::Pipe)>,
     collector: Volume,
     pipe: gas::Pipe,
-    cylinders: Vec<usize>,
 }
 
 /// A running engine: mechanism + fixed-wiring gas network + combustion.
@@ -53,12 +57,17 @@ pub struct Engine {
 
     ambient: Volume,
     plenum: Volume,
+    /// One intake runner per chamber (plenum → valve end).
+    runners: Vec<gas::Pipe>,
     banks: Vec<ExhaustBank>,
     chambers: Vec<Volume>,
     intake_valve: Valve,
     exhaust_valve: Valve,
     throttle_area: f64,
     idle_bleed: f64,
+    idle_rpm_target: f64,
+    /// Idle air control valve opening, 0..1 (proportional on rpm sag, slewed).
+    iac: f64,
     combustion: Combustion,
 
     inertia: f64,
@@ -97,16 +106,43 @@ impl Engine {
         if let Some(missing) = assigned.iter().position(|a| !a) {
             return Err(format!("cylinder {missing} is not in any exhaust bank"));
         }
+        // Same per-kg heat release as in-cylinder combustion, reused for afterburn.
+        let q_charge =
+            cfg.fuel.lhv_mj_per_kg * 1e6 / (1.0 + cfg.fuel.afr) * cfg.fuel.combustion_efficiency;
         let banks = cfg
             .exhaust
             .banks
             .iter()
             .map(|b| {
                 Ok(ExhaustBank {
+                    primaries: b
+                        .cylinders
+                        .iter()
+                        .map(|&ci| {
+                            Ok((
+                                ci,
+                                gas::Pipe::new(
+                                    b.primary.length_m,
+                                    b.primary.diameter_mm / 1000.0,
+                                    q_charge,
+                                )?,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>, String>>()?,
                     collector: Volume::new_ambient(b.collector_volume_l / 1000.0),
-                    pipe: gas::Pipe::new(b.pipe.length_m, b.pipe.diameter_mm / 1000.0)?,
-                    cylinders: b.cylinders.clone(),
+                    pipe: gas::Pipe::new(b.pipe.length_m, b.pipe.diameter_mm / 1000.0, q_charge)?,
                 })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        // No afterburn on the intake side: overlap reversion would otherwise
+        // light a continuous fire in the runner and starve the engine.
+        let runners = (0..n)
+            .map(|_| {
+                gas::Pipe::new(
+                    cfg.intake.runner.length_m,
+                    cfg.intake.runner.diameter_mm / 1000.0,
+                    0.0,
+                )
             })
             .collect::<Result<Vec<_>, String>>()?;
         let throttle_d = cfg.intake.throttle_diameter_mm / 1000.0;
@@ -123,12 +159,15 @@ impl Engine {
             omega: 0.0,
             ambient: Volume::new_ambient(1000.0),
             plenum: Volume::new_ambient(cfg.intake.plenum_volume_l / 1000.0),
+            runners,
             banks,
             chambers,
             intake_valve: Valve::from_config(&cfg.valvetrain.intake)?,
             exhaust_valve: Valve::from_config(&cfg.valvetrain.exhaust)?,
             throttle_area: PI / 4.0 * throttle_d * throttle_d,
             idle_bleed: cfg.intake.idle_bleed,
+            idle_rpm_target: cfg.intake.idle_rpm_target,
+            iac: 0.0,
             combustion: Combustion::new(&cfg.ignition, &cfg.fuel, n),
             inertia: cfg.crank.inertia_kgm2,
             fric_const: cfg.crank.friction_constant_nm,
@@ -168,39 +207,51 @@ impl Engine {
 
         let theta_prev = self.theta;
 
+        // Idle air control: proportional on rpm sag below target, slew-limited.
+        let sag = (self.idle_rpm_target - self.rpm()) / self.idle_rpm_target.max(1.0);
+        let iac_target = (sag * 4.0).clamp(0.0, 1.0);
+        let iac_slew = IAC_SLEW * dt;
+        self.iac += (iac_target - self.iac).clamp(-iac_slew, iac_slew);
+
         // Gas exchange.
-        let thr_area =
-            self.throttle_area * (self.idle_bleed + (1.0 - self.idle_bleed) * self.throttle_actual);
+        let thr_area = self.throttle_area
+            * (self.idle_bleed + (1.0 - self.idle_bleed) * self.throttle_actual)
+            + self.throttle_area * IAC_MAX_FRAC * self.iac;
         gas::exchange(&mut self.ambient, &mut self.plenum, thr_area, THROTTLE_CD, dt);
+        // Intake: plenum → runner (inertial inlet) … runner outlet → valve → chamber.
         for i in 0..self.chambers.len() {
             let phi = wrap(self.theta - self.mech.fire_angle(i), CYCLE);
             let a_in = self.intake_valve.area(phi);
             if a_in > 0.0 {
                 gas::exchange(
-                    &mut self.plenum,
+                    self.runners[i].outlet_mut(),
                     &mut self.chambers[i],
                     a_in,
                     self.intake_valve.cd,
                     dt,
                 );
             }
+            self.runners[i].step(Some(&mut self.plenum), None, dt);
         }
+        // Exhaust: chamber → valve → primary (closed at valve end) → collector → pipe → out.
         let mut tail_flow = 0.0;
         for bank in &mut self.banks {
-            for &i in &bank.cylinders {
-                let phi = wrap(self.theta - self.mech.fire_angle(i), CYCLE);
+            for (i, primary) in &mut bank.primaries {
+                let phi = wrap(self.theta - self.mech.fire_angle(*i), CYCLE);
                 let a_ex = self.exhaust_valve.area(phi);
                 if a_ex > 0.0 {
                     gas::exchange(
-                        &mut self.chambers[i],
-                        &mut bank.collector,
+                        &mut self.chambers[*i],
+                        primary.inlet_mut(),
                         a_ex,
                         self.exhaust_valve.cd,
                         dt,
                     );
                 }
+                primary.step(None, Some(&mut bank.collector), dt);
             }
-            tail_flow += bank.pipe.step(&mut bank.collector, &mut self.ambient, dt);
+            gas::afterburn(&mut bank.collector, self.combustion.q_per_kg(), dt);
+            tail_flow += bank.pipe.step(Some(&mut bank.collector), Some(&mut self.ambient), dt);
         }
 
         // Combustion and wall heat loss.

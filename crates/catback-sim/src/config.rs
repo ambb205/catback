@@ -64,8 +64,13 @@ pub struct ValveConfig {
 pub struct IntakeConfig {
     pub plenum_volume_l: f64,
     pub throttle_diameter_mm: f64,
-    /// Fraction of throttle area that stays open at closed throttle (idle air).
+    /// Fraction of throttle area that stays open at closed throttle (base idle screw).
     pub idle_bleed: f64,
+    /// Idle air control target: a feedback valve feeds extra air when rpm sags
+    /// below this, which is what lets big-overlap cams idle without stalling.
+    pub idle_rpm_target: f64,
+    /// Per-cylinder intake runner (plenum → valve): induction honk and ram tuning.
+    pub runner: PipeConfig,
 }
 
 /// Exhaust routing. Each bank is a group of cylinders sharing a collector and
@@ -80,7 +85,9 @@ pub struct ExhaustConfig {
 pub struct ExhaustBankConfig {
     /// Cylinder indices (into `mechanism.cylinders`) feeding this bank.
     pub cylinders: Vec<usize>,
-    /// Header-merge volume between the exhaust valves and the pipe.
+    /// Per-cylinder header tube (valve → collector): rasp and burble texture.
+    pub primary: PipeConfig,
+    /// Header-merge volume between the primaries and the pipe.
     pub collector_volume_l: f64,
     /// The exhaust pipe proper — its length/diameter tune the resonances.
     pub pipe: PipeConfig,

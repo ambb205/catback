@@ -126,6 +126,22 @@ pub struct Pipe {
     area: f64,
     dx: f64,
     diameter: f64,
+    /// Heat released per kg of fresh charge that autoignites in a hot cell
+    /// (decel pops and burble). Zero disables afterburn.
+    q_afterburn: f64,
+}
+
+/// Fresh charge sitting in gas hotter than this lights off.
+const AFTERBURN_TEMP: f64 = 850.0;
+/// Fraction of a cell's fresh charge consumed per second once burning.
+const AFTERBURN_RATE: f64 = 400.0;
+
+/// Autoignition of unburned charge in a hot volume (exhaust afterfire).
+pub fn afterburn(v: &mut Volume, q_per_kg: f64, dt: f64) {
+    if q_per_kg > 0.0 && v.fresh > 1e-9 && v.temperature() > AFTERBURN_TEMP {
+        let dm = v.fresh * (AFTERBURN_RATE * dt).min(1.0);
+        v.burn_fresh(dm, q_per_kg);
+    }
 }
 
 /// Target cell length. CFL: must stay above c_max·dt ≈ 25 mm for hot exhaust
@@ -142,7 +158,7 @@ const PIPE_WALL_TEMP: f64 = 500.0;
 const PIPE_COOL_RATE: f64 = 2.0;
 
 impl Pipe {
-    pub fn new(length: f64, diameter: f64) -> Result<Self, String> {
+    pub fn new(length: f64, diameter: f64, q_afterburn: f64) -> Result<Self, String> {
         if length <= 0.0 || diameter <= 0.0 {
             return Err("pipe needs positive length and diameter".into());
         }
@@ -155,7 +171,20 @@ impl Pipe {
             area,
             dx,
             diameter,
+            q_afterburn,
         })
+    }
+
+    /// First cell — connect valves or orifices here when the inlet end is
+    /// otherwise closed (e.g. an exhaust primary at the valve).
+    pub fn inlet_mut(&mut self) -> &mut Volume {
+        &mut self.cells[0]
+    }
+
+    /// Last cell — ditto for the outlet end (e.g. an intake runner at the valve).
+    pub fn outlet_mut(&mut self) -> &mut Volume {
+        let n = self.cells.len();
+        &mut self.cells[n - 1]
     }
 
     /// Momentum update for one face, with amplitude-dependent damping and a
@@ -170,19 +199,24 @@ impl Pipe {
         f.clamp(-sonic, sonic)
     }
 
-    /// Advance one step: `from` feeds the inlet, `to` receives the outlet
-    /// (accumulator deltas only; callers apply them). Cells are applied here.
+    /// Advance one step. `from` feeds the inlet, `to` receives the outlet;
+    /// `None` is a closed (reflective) end — physically right at a valve, and
+    /// what makes primaries and runners quarter-wave resonators. Ends receive
+    /// accumulator deltas only (callers apply them); cells are applied here.
     /// Returns the outlet mass flow, kg/s, positive out.
-    pub fn step(&mut self, from: &mut Volume, to: &mut Volume, dt: f64) -> f64 {
+    pub fn step(&mut self, mut from: Option<&mut Volume>, mut to: Option<&mut Volume>, dt: f64) -> f64 {
         let n = self.cells.len();
         // Momentum first, from start-of-step pressures: dṁ/dt = A(p_L−p_R)/dx − f·ṁ.
-        self.flows[0] = self.face_flow(
-            self.flows[0],
-            from.pressure(),
-            self.cells[0].pressure(),
-            &self.cells[0],
-            dt,
-        );
+        self.flows[0] = match &from {
+            Some(v) => self.face_flow(
+                self.flows[0],
+                v.pressure(),
+                self.cells[0].pressure(),
+                &self.cells[0],
+                dt,
+            ),
+            None => 0.0,
+        };
         for i in 1..n {
             self.flows[i] = self.face_flow(
                 self.flows[i],
@@ -192,30 +226,41 @@ impl Pipe {
                 dt,
             );
         }
-        self.flows[n] = self.face_flow(
-            self.flows[n],
-            self.cells[n - 1].pressure(),
-            to.pressure(),
-            &self.cells[n - 1],
-            dt,
-        );
+        self.flows[n] = match &to {
+            Some(v) => self.face_flow(
+                self.flows[n],
+                self.cells[n - 1].pressure(),
+                v.pressure(),
+                &self.cells[n - 1],
+                dt,
+            ),
+            None => 0.0,
+        };
 
         // Then advect mass/energy/composition upwind along the face flows.
-        for i in 0..=n {
+        if let Some(from) = from.as_deref_mut() {
+            let dm = self.flows[0] * dt;
+            if dm >= 0.0 {
+                transfer(from, &mut self.cells[0], dm);
+            } else {
+                transfer(&mut self.cells[0], from, -dm);
+            }
+        }
+        for i in 1..n {
             let dm = self.flows[i] * dt;
-            match (i, dm >= 0.0) {
-                (0, true) => transfer(from, &mut self.cells[0], dm),
-                (0, false) => transfer(&mut self.cells[0], from, -dm),
-                (i, true) if i == n => transfer(&mut self.cells[n - 1], to, dm),
-                (i, false) if i == n => transfer(to, &mut self.cells[n - 1], -dm),
-                (i, true) => {
-                    let (a, b) = self.cells.split_at_mut(i);
-                    transfer(&mut a[i - 1], &mut b[0], dm);
-                }
-                (i, false) => {
-                    let (a, b) = self.cells.split_at_mut(i);
-                    transfer(&mut b[0], &mut a[i - 1], -dm);
-                }
+            let (a, b) = self.cells.split_at_mut(i);
+            if dm >= 0.0 {
+                transfer(&mut a[i - 1], &mut b[0], dm);
+            } else {
+                transfer(&mut b[0], &mut a[i - 1], -dm);
+            }
+        }
+        if let Some(to) = to.as_deref_mut() {
+            let dm = self.flows[n] * dt;
+            if dm >= 0.0 {
+                transfer(&mut self.cells[n - 1], to, dm);
+            } else {
+                transfer(to, &mut self.cells[n - 1], -dm);
             }
         }
 
@@ -224,6 +269,7 @@ impl Pipe {
             if t > PIPE_WALL_TEMP {
                 cell.add_heat(-PIPE_COOL_RATE * cell.mass * CV * (t - PIPE_WALL_TEMP) * dt);
             }
+            afterburn(cell, self.q_afterburn, dt);
             cell.apply();
         }
         self.flows[n]
@@ -271,9 +317,21 @@ mod tests {
     }
 
     #[test]
+    fn closed_pipe_conserves_mass_exactly() {
+        let mut pipe = Pipe::new(0.5, 0.04, 0.0).unwrap();
+        pipe.cells[0].energy *= 1.3;
+        let m0 = pipe.total_mass();
+        for _ in 0..2000 {
+            pipe.step(None, None, 1.0 / 48_000.0);
+        }
+        assert!((pipe.total_mass() - m0).abs() / m0 < 1e-12);
+        assert!(pipe.cells.iter().all(|c| c.pressure().is_finite()));
+    }
+
+    #[test]
     fn pipe_propagates_waves_at_sound_speed() {
         let length = 1.0;
-        let mut pipe = Pipe::new(length, 0.05).unwrap();
+        let mut pipe = Pipe::new(length, 0.05, 0.0).unwrap();
         let mut inlet = Volume::new_ambient(1.0);
         let mut outlet = Volume::new_ambient(1.0);
         // Pop the inlet cell +20 kPa and time the pulse's arrival at the far end.
@@ -286,7 +344,7 @@ mod tests {
         let last = pipe.cells.len() - 1;
         let m0 = pipe.total_mass() + inlet.mass + outlet.mass;
         for step in 0..400 {
-            pipe.step(&mut inlet, &mut outlet, dt);
+            pipe.step(Some(&mut inlet), Some(&mut outlet), dt);
             inlet.apply();
             outlet.apply();
             let p = pipe.cells[last].pressure();

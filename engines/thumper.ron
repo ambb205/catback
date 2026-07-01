@@ -36,16 +36,25 @@ EngineConfig(
     intake: (
         plenum_volume_l: 1.6,
         throttle_diameter_mm: 34.0,
-        idle_bleed: 0.009,
+        idle_bleed: 0.005,
+        idle_rpm_target: 1100.0,
+        runner: (
+            length_m: 0.30,
+            diameter_mm: 40.0,
+        ),
     ),
     exhaust: (
         banks: [
             (
                 cylinders: [0],
-                collector_volume_l: 0.6,
+                primary: (
+                    length_m: 0.70,
+                    diameter_mm: 38.0,
+                ),
+                collector_volume_l: 0.4,
                 pipe: (
-                    length_m: 1.6,
-                    diameter_mm: 42.0,
+                    length_m: 1.2,
+                    diameter_mm: 45.0,
                 ),
             ),
         ],

@@ -26,7 +26,9 @@ fn main() {
     let mut caught = false;
     let (mut flow_peak, mut flow_rate_peak, mut flow_prev) = (0.0f64, 0.0f64, 0.0f64);
 
-    let total = 8.0;
+    // Script: crank+catch, 5 s idle (long enough for the IAC to settle),
+    // pull to the limiter, then a long decel for overrun burble.
+    let total = 12.0;
     let mut t = 0.0f64;
     let mut next_report = 0.0f64;
     let wall = Instant::now();
@@ -38,11 +40,11 @@ fn main() {
             println!("t={t:5.2}s  CAUGHT at {rpm:6.0} rpm");
         }
         engine.inputs.starter = t >= 0.5 && !caught && t < 4.0;
-        engine.inputs.throttle = if t < 4.0 {
+        engine.inputs.throttle = if t < 7.0 {
             0.0
-        } else if t < 5.0 {
-            (t - 4.0) * 0.8
-        } else if t < 6.5 {
+        } else if t < 8.0 {
+            (t - 7.0) * 0.8
+        } else if t < 9.5 {
             0.8
         } else {
             0.0
@@ -62,7 +64,7 @@ fn main() {
                 engine.gauges().torque_nm,
                 engine.gauges().throttle,
             );
-            next_report += 0.25;
+            next_report += 0.5;
         }
         t += DT;
     }

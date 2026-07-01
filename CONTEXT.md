@@ -29,6 +29,14 @@ A connection between two Volumes that computes mass flow from pressure different
 A 1D duct in the Gas Network: a chain of small Volumes joined by faces that carry gas inertia, so pressure waves propagate and reflect. Pipe acoustics (and backpressure) live here.
 _Avoid_: duct, tube
 
+**Primary**:
+The per-cylinder exhaust Pipe from a chamber's exhaust valve (closed end) to its Exhaust Bank's collector.
+_Avoid_: header tube
+
+**Runner**:
+The per-cylinder intake Pipe from the plenum to the intake valve (closed end).
+_Avoid_: intake tract
+
 **Exhaust Bank**:
 A group of Chambers whose exhaust valves feed one shared collector Volume and tailpipe. The firing spacing *within* a bank shapes the exhaust character (uneven spacing is the crossplane-V8 rumble).
 _Avoid_: header, manifold (as the general term)
