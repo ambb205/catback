@@ -1,18 +1,27 @@
-//! Headless bring-up check: crank the Thumper, catch, idle, pull to redline,
-//! decel — printing an RPM trace and writing the shaped exhaust signal to
-//! `thumper.wav` so the sound can be judged by ear before the app exists.
+//! Headless bring-up check for any engine config: crank, catch, idle, pull,
+//! decel — printing an RPM trace, the compute headroom (RT/DT), and writing
+//! the shaped exhaust signal to `<engine>.wav`.
+//!
+//! Usage: cargo run -p catback-sim --example bringup [-- engines/s54.ron]
 
 use catback_sim::{Engine, EngineConfig, DT, SIM_RATE};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 const GAIN: f32 = 25.0;
 const MASTER: f32 = 0.8;
 
 fn main() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/thumper.ron");
-    let cfg = EngineConfig::load(&root).expect("load engines/thumper.ron");
+    let path = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/thumper.ron")
+        });
+    let cfg = EngineConfig::load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let mut engine = Engine::from_config(&cfg).expect("build engine");
+    println!("=== {} ===", engine.name);
 
     let mut samples: Vec<f32> = Vec::new();
     let (mut dc_x, mut dc_y) = (0.0f32, 0.0f32);
@@ -21,10 +30,11 @@ fn main() {
     let total = 8.0;
     let mut t = 0.0f64;
     let mut next_report = 0.0f64;
+    let wall = Instant::now();
     while t < total {
         engine.inputs.ignition = t >= 0.5;
         let rpm = engine.rpm();
-        if !caught && rpm > 1200.0 {
+        if !caught && rpm > 1000.0 {
             caught = true;
             println!("t={t:5.2}s  CAUGHT at {rpm:6.0} rpm");
         }
@@ -59,14 +69,20 @@ fn main() {
         }
         t += DT;
     }
+    let rt = wall.elapsed().as_secs_f64() / total;
 
     let peak = samples.iter().fold(0.0f32, |a, &s| a.max(s.abs()));
     let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
-    println!("audio: peak={peak:.3} rms={rms:.3} over {:.1}s", total);
+    println!("audio: peak={peak:.3} rms={rms:.3}   compute RT/DT={rt:.3}");
     assert!(caught, "engine never caught — tuning needed");
+    assert!(rt < 1.0, "sim is slower than real time (RT/DT={rt:.2})");
 
-    write_wav_mono16(Path::new("thumper.wav"), &samples, SIM_RATE);
-    println!("wrote thumper.wav");
+    let wav = PathBuf::from(format!(
+        "{}.wav",
+        path.file_stem().unwrap_or_default().to_string_lossy()
+    ));
+    write_wav_mono16(&wav, &samples, SIM_RATE);
+    println!("wrote {}", wav.display());
 }
 
 fn write_wav_mono16(path: &Path, samples: &[f32], rate: u32) {

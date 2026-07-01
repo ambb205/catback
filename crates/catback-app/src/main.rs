@@ -36,6 +36,8 @@ struct App {
     pending_reload: Option<(PathBuf, Instant)>,
     status: String,
     controls: Controls,
+    /// Sticky torque-gauge full-scale; grows to fit whatever engine is loaded.
+    torque_scale: f64,
 }
 
 fn engines_dir() -> PathBuf {
@@ -50,7 +52,10 @@ fn engines_dir() -> PathBuf {
 impl App {
     fn new() -> anyhow::Result<Self> {
         let dir = engines_dir();
-        let path = dir.join("thumper.ron");
+        let path = std::env::args()
+            .nth(1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.join("thumper.ron"));
         let cfg = EngineConfig::load(&path)
             .map_err(|e| anyhow!("{}: {e}", path.display()))?;
         let engine = Engine::from_config(&cfg).map_err(|e| anyhow!(e))?;
@@ -71,6 +76,7 @@ impl App {
             pending_reload: None,
             status: format!("loaded {name}"),
             controls: Controls::default(),
+            torque_scale: 80.0,
         })
     }
 
@@ -129,7 +135,10 @@ impl eframe::App for App {
         if !snap.status.is_empty() && snap.status != "running" {
             self.status = snap.status.clone();
         }
-        cockpit::draw(ui, &snap, &mut self.controls, &self.status);
+        if snap.gauges.torque_nm > 0.85 * self.torque_scale {
+            self.torque_scale = (snap.gauges.torque_nm * 1.4 / 50.0).ceil() * 50.0;
+        }
+        cockpit::draw(ui, &snap, &mut self.controls, &self.status, self.torque_scale);
 
         // The cockpit animates continuously.
         ctx.request_repaint();

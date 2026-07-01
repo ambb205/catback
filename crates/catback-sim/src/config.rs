@@ -68,8 +68,18 @@ pub struct IntakeConfig {
     pub idle_bleed: f64,
 }
 
+/// Exhaust routing. Each bank is a group of cylinders sharing a collector and
+/// tailpipe — the uneven firing spacing *within* a bank is what gives a
+/// crossplane V8 its rumble, so bank assignment shapes the sound directly.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExhaustConfig {
+    pub banks: Vec<ExhaustBankConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExhaustBankConfig {
+    /// Cylinder indices (into `mechanism.cylinders`) feeding this bank.
+    pub cylinders: Vec<usize>,
     pub runner_volume_l: f64,
     pub tailpipe_diameter_mm: f64,
 }

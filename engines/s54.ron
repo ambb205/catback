@@ -1,0 +1,76 @@
+// BMW S54B32 — 3.2L naturally aspirated inline-6 (E46 M3). 8000 rpm screamer.
+// Firing order 1-5-3-6-2-4, 120° spacing. Cylinder indices 0..5 = cylinders 1..6.
+// Headers are the classic two 3-into-1 groups (cyl 1-3, 4-6): each bank fires
+// evenly every 240°, which is what gives a straight-six its smooth howl.
+EngineConfig(
+    name: "BMW S54B32 // 3.2L I6",
+    mechanism: CrankSlider((
+        bore_mm: 87.0,
+        stroke_mm: 91.0,
+        rod_mm: 139.0,
+        compression_ratio: 11.5,
+        cylinders: [
+            (fire_deg: 0.0),   // cyl 1
+            (fire_deg: 480.0), // cyl 2
+            (fire_deg: 240.0), // cyl 3
+            (fire_deg: 600.0), // cyl 4
+            (fire_deg: 120.0), // cyl 5
+            (fire_deg: 360.0), // cyl 6
+        ],
+    )),
+    crank: (
+        inertia_kgm2: 0.32,
+        friction_constant_nm: 7.0,
+        friction_viscous_nms: 0.05,
+    ),
+    valvetrain: (
+        intake: (
+            diameter_mm: 38.0,
+            max_lift_mm: 10.5,
+            open_deg: 330.0,
+            close_deg: 610.0,
+            cd: 0.65,
+        ),
+        exhaust: (
+            diameter_mm: 32.0,
+            max_lift_mm: 10.0,
+            open_deg: 120.0,
+            close_deg: 390.0,
+            cd: 0.65,
+        ),
+    ),
+    intake: (
+        plenum_volume_l: 3.2,
+        throttle_diameter_mm: 78.0,
+        idle_bleed: 0.006,
+    ),
+    exhaust: (
+        banks: [
+            (
+                cylinders: [0, 1, 2],
+                runner_volume_l: 2.0,
+                tailpipe_diameter_mm: 50.0,
+            ),
+            (
+                cylinders: [3, 4, 5],
+                runner_volume_l: 2.0,
+                tailpipe_diameter_mm: 50.0,
+            ),
+        ],
+    ),
+    ignition: (
+        timing_deg_btdc: 24.0,
+        burn_duration_deg: 50.0,
+        rev_limit_rpm: 8000.0,
+    ),
+    fuel: (
+        afr: 14.7,
+        lhv_mj_per_kg: 44.0,
+        combustion_efficiency: 0.85,
+    ),
+    starter: (
+        // At-crank torque (starter motor × ring-gear reduction).
+        torque_nm: 150.0,
+        max_rpm: 400.0,
+    ),
+)

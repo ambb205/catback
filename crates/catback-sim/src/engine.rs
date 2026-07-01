@@ -32,6 +32,13 @@ pub struct Gauges {
     pub ignition: bool,
     pub starter: bool,
     pub dyno_nm: f64,
+    pub rev_limit_rpm: f64,
+}
+
+struct ExhaustBank {
+    collector: Volume,
+    tailpipe_area: f64,
+    cylinders: Vec<usize>,
 }
 
 /// A running engine: mechanism + fixed-wiring gas network + combustion.
@@ -47,13 +54,12 @@ pub struct Engine {
 
     ambient: Volume,
     plenum: Volume,
-    collector: Volume,
+    banks: Vec<ExhaustBank>,
     chambers: Vec<Volume>,
     intake_valve: Valve,
     exhaust_valve: Valve,
     throttle_area: f64,
     idle_bleed: f64,
-    tailpipe_area: f64,
     combustion: Combustion,
 
     inertia: f64,
@@ -61,6 +67,7 @@ pub struct Engine {
     fric_visc: f64,
     starter_torque: f64,
     starter_max: f64,
+    rev_limit_rpm: f64,
 
     pub inputs: Inputs,
     throttle_actual: f64,
@@ -71,11 +78,40 @@ impl Engine {
     pub fn from_config(cfg: &EngineConfig) -> Result<Self, String> {
         let mech = mechanism::build(&cfg.mechanism)?;
         let n = mech.chamber_count();
-        if cfg.intake.plenum_volume_l <= 0.0 || cfg.exhaust.runner_volume_l <= 0.0 {
-            return Err("plenum and runner volumes must be positive".into());
+        if cfg.intake.plenum_volume_l <= 0.0 {
+            return Err("plenum volume must be positive".into());
         }
+        let mut assigned = vec![false; n];
+        for bank in &cfg.exhaust.banks {
+            if bank.runner_volume_l <= 0.0 {
+                return Err("runner volume must be positive".into());
+            }
+            for &ci in &bank.cylinders {
+                if ci >= n {
+                    return Err(format!("exhaust bank references cylinder {ci}, engine has {n}"));
+                }
+                if std::mem::replace(&mut assigned[ci], true) {
+                    return Err(format!("cylinder {ci} appears in more than one exhaust bank"));
+                }
+            }
+        }
+        if let Some(missing) = assigned.iter().position(|a| !a) {
+            return Err(format!("cylinder {missing} is not in any exhaust bank"));
+        }
+        let banks = cfg
+            .exhaust
+            .banks
+            .iter()
+            .map(|b| {
+                let tail_d = b.tailpipe_diameter_mm / 1000.0;
+                ExhaustBank {
+                    collector: Volume::new_ambient(b.runner_volume_l / 1000.0),
+                    tailpipe_area: PI / 4.0 * tail_d * tail_d,
+                    cylinders: b.cylinders.clone(),
+                }
+            })
+            .collect();
         let throttle_d = cfg.intake.throttle_diameter_mm / 1000.0;
-        let tail_d = cfg.exhaust.tailpipe_diameter_mm / 1000.0;
         let chambers = (0..n)
             .map(|i| {
                 let mut v = Volume::new_ambient(mech.volume(i, 0.0));
@@ -89,19 +125,19 @@ impl Engine {
             omega: 0.0,
             ambient: Volume::new_ambient(1000.0),
             plenum: Volume::new_ambient(cfg.intake.plenum_volume_l / 1000.0),
-            collector: Volume::new_ambient(cfg.exhaust.runner_volume_l / 1000.0),
+            banks,
             chambers,
             intake_valve: Valve::from_config(&cfg.valvetrain.intake)?,
             exhaust_valve: Valve::from_config(&cfg.valvetrain.exhaust)?,
             throttle_area: PI / 4.0 * throttle_d * throttle_d,
             idle_bleed: cfg.intake.idle_bleed,
-            tailpipe_area: PI / 4.0 * tail_d * tail_d,
             combustion: Combustion::new(&cfg.ignition, &cfg.fuel, n),
             inertia: cfg.crank.inertia_kgm2,
             fric_const: cfg.crank.friction_constant_nm,
             fric_visc: cfg.crank.friction_viscous_nms,
             starter_torque: cfg.starter.torque_nm,
             starter_max: cfg.starter.max_rpm * TAU / 60.0,
+            rev_limit_rpm: cfg.ignition.rev_limit_rpm,
             inputs: Inputs::default(),
             throttle_actual: 0.0,
             torque_ema: 0.0,
@@ -150,24 +186,30 @@ impl Engine {
                     dt,
                 );
             }
-            let a_ex = self.exhaust_valve.area(phi);
-            if a_ex > 0.0 {
-                gas::exchange(
-                    &mut self.chambers[i],
-                    &mut self.collector,
-                    a_ex,
-                    self.exhaust_valve.cd,
-                    dt,
-                );
-            }
         }
-        let tail_flow = gas::exchange(
-            &mut self.collector,
-            &mut self.ambient,
-            self.tailpipe_area,
-            TAILPIPE_CD,
-            dt,
-        );
+        let mut tail_flow = 0.0;
+        for bank in &mut self.banks {
+            for &i in &bank.cylinders {
+                let phi = wrap(self.theta - self.mech.fire_angle(i), CYCLE);
+                let a_ex = self.exhaust_valve.area(phi);
+                if a_ex > 0.0 {
+                    gas::exchange(
+                        &mut self.chambers[i],
+                        &mut bank.collector,
+                        a_ex,
+                        self.exhaust_valve.cd,
+                        dt,
+                    );
+                }
+            }
+            tail_flow += gas::exchange(
+                &mut bank.collector,
+                &mut self.ambient,
+                bank.tailpipe_area,
+                TAILPIPE_CD,
+                dt,
+            );
+        }
 
         // Combustion and wall heat loss.
         for i in 0..self.chambers.len() {
@@ -188,13 +230,13 @@ impl Engine {
                 ch.add_heat(-CHAMBER_COOL_RATE * ch.mass * gas::CV * (t - WALL_TEMP) * dt);
             }
         }
-        for plenum in [&mut self.plenum, &mut self.collector] {
+        let plena = std::iter::once(&mut self.plenum)
+            .chain(self.banks.iter_mut().map(|b| &mut b.collector));
+        for plenum in plena {
             let t = plenum.temperature();
             plenum.add_heat(-PLENUM_COOL_RATE * plenum.mass * gas::CV * (t - T_ATM) * dt);
+            plenum.apply();
         }
-
-        self.plenum.apply();
-        self.collector.apply();
         for ch in &mut self.chambers {
             ch.apply();
         }
@@ -242,6 +284,7 @@ impl Engine {
             ignition: self.inputs.ignition,
             starter: self.inputs.starter,
             dyno_nm: self.inputs.dyno_nm,
+            rev_limit_rpm: self.rev_limit_rpm,
         }
     }
 }

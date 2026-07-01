@@ -39,8 +39,13 @@ EngineConfig(
         idle_bleed: 0.009,
     ),
     exhaust: (
-        runner_volume_l: 1.2,
-        tailpipe_diameter_mm: 38.0,
+        banks: [
+            (
+                cylinders: [0],
+                runner_volume_l: 1.2,
+                tailpipe_diameter_mm: 38.0,
+            ),
+        ],
     ),
     ignition: (
         timing_deg_btdc: 22.0,

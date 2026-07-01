@@ -9,7 +9,9 @@ See `CONTEXT.md` for the project glossary and `docs/adr/` for the architectural 
 ## Run
 
 ```
-cargo run -p catback-app
+cargo run -p catback-app                            # Thumper 500 single
+cargo run -p catback-app -- engines/s54.ron         # BMW S54 inline-6
+cargo run -p catback-app -- engines/v8_crossplane.ron
 ```
 
 Controls: `W` / `↑` throttle · `S` starter (hold) · `I` ignition toggle · dyno load via slider.
@@ -25,11 +27,11 @@ hot-reloads on save — edit values while the engine is running and hear the cha
 ## Headless bring-up
 
 ```
-cargo run -p catback-sim --example thumper_run
+cargo run -p catback-sim --example bringup -- engines/s54.ron
 ```
 
-Cranks, starts and revs the Thumper without a window, prints an RPM/MAP/torque trace,
-and writes the exhaust audio to `thumper.wav`.
+Cranks, starts and revs any engine without a window, prints an RPM/MAP/torque trace
+plus compute headroom, and writes the exhaust audio to `<engine>.wav`.
 
 ## Workspace
 

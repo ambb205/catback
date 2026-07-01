@@ -25,6 +25,10 @@ A lumped (0D) gas region with pressure/temperature/mixture state — intake mani
 **Flow Element**:
 A connection between two Volumes that computes mass flow from pressure differential and effective flow area — throttle, valve, pipe, restriction.
 
+**Exhaust Bank**:
+A group of Chambers whose exhaust valves feed one shared collector Volume and tailpipe. The firing spacing *within* a bank shapes the exhaust character (uneven spacing is the crossplane-V8 rumble).
+_Avoid_: header, manifold (as the general term)
+
 **Dyno Brake**:
 The adjustable crank load that lets the engine hold steady-state RPM under throttle.
 _Avoid_: dynamometer (we model the load, not a measurement device)

@@ -32,16 +32,28 @@ impl Default for Controls {
     }
 }
 
-pub fn draw(root: &mut Ui, snap: &UiSnapshot, controls: &mut Controls, status: &str) {
+pub fn draw(
+    root: &mut Ui,
+    snap: &UiSnapshot,
+    controls: &mut Controls,
+    status: &str,
+    torque_scale: f64,
+) {
+    let rev_limit = if snap.gauges.rev_limit_rpm > 0.0 {
+        snap.gauges.rev_limit_rpm
+    } else {
+        8000.0
+    };
+    let rpm_max = ((rev_limit * 1.2) / 1000.0).ceil() * 1000.0;
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(BG).inner_margin(egui::Margin::same(14)))
         .show(root, |ui| {
             header(ui, snap, status);
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                gauge(ui, 260.0, "ENGINE SPEED", "RPM", snap.gauges.rpm, 0.0, 9000.0, Some(8000.0));
+                gauge(ui, 260.0, "ENGINE SPEED", "RPM", snap.gauges.rpm, 0.0, rpm_max, Some(rev_limit));
                 gauge(ui, 190.0, "MANIFOLD PRESSURE", "KPA", snap.gauges.map_kpa, 0.0, 110.0, None);
-                gauge(ui, 190.0, "TORQUE", "NM", snap.gauges.torque_nm, -20.0, 80.0, None);
+                gauge(ui, 190.0, "TORQUE", "NM", snap.gauges.torque_nm, -0.25 * torque_scale, torque_scale, None);
                 ui.add_space(8.0);
                 side_panel(ui, snap, controls);
             });
