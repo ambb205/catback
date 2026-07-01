@@ -25,6 +25,10 @@ A lumped (0D) gas region with pressure/temperature/mixture state — intake mani
 **Flow Element**:
 A connection between two Volumes that computes mass flow from pressure differential and effective flow area — throttle, valve, pipe, restriction.
 
+**Pipe**:
+A 1D duct in the Gas Network: a chain of small Volumes joined by faces that carry gas inertia, so pressure waves propagate and reflect. Pipe acoustics (and backpressure) live here.
+_Avoid_: duct, tube
+
 **Exhaust Bank**:
 A group of Chambers whose exhaust valves feed one shared collector Volume and tailpipe. The firing spacing *within* a bank shapes the exhaust character (uneven spacing is the crossplane-V8 rumble).
 _Avoid_: header, manifold (as the general term)

@@ -114,6 +114,126 @@ pub fn exchange(a: &mut Volume, b: &mut Volume, area: f64, cd: f64, dt: f64) -> 
     }
 }
 
+/// A 1D duct discretized as a chain of cells (compliance) joined by faces that
+/// carry a mass-flow state (gas inertance). This staggered ladder propagates
+/// pressure waves at the physical sound speed and reflects them at the ends —
+/// pipe acoustics (resonance, drone, rasp) emerge from it (ADR-0005).
+pub struct Pipe {
+    cells: Vec<Volume>,
+    /// Face mass flows, kg/s, positive toward the outlet. `flows[0]` is the
+    /// inlet face, `flows[cells.len()]` the outlet face.
+    flows: Vec<f64>,
+    area: f64,
+    dx: f64,
+    diameter: f64,
+}
+
+/// Target cell length. CFL: must stay above c_max·dt ≈ 25 mm for hot exhaust
+/// gas at the 48 kHz step rate; 30 mm resolves acoustics up to ~9 kHz.
+const PIPE_DX: f64 = 0.030;
+/// Linear damping on face flows (wall friction + radiation losses), 1/s.
+const PIPE_FRICTION: f64 = 30.0;
+/// Turbulent friction: damping grows as f_D/2 · |u|/D, which is what keeps
+/// resonances from building to unphysical amplitudes while leaving
+/// small-signal acoustics almost untouched (Darcy f_D ≈ 0.04).
+const PIPE_TURB_FRICTION: f64 = 0.02;
+/// Exhaust pipes run hot; cells cool gently toward this, not ambient.
+const PIPE_WALL_TEMP: f64 = 500.0;
+const PIPE_COOL_RATE: f64 = 2.0;
+
+impl Pipe {
+    pub fn new(length: f64, diameter: f64) -> Result<Self, String> {
+        if length <= 0.0 || diameter <= 0.0 {
+            return Err("pipe needs positive length and diameter".into());
+        }
+        let cells_n = ((length / PIPE_DX).round() as usize).max(2);
+        let dx = length / cells_n as f64;
+        let area = std::f64::consts::PI / 4.0 * diameter * diameter;
+        Ok(Self {
+            cells: (0..cells_n).map(|_| Volume::new_ambient(area * dx)).collect(),
+            flows: vec![0.0; cells_n + 1],
+            area,
+            dx,
+            diameter,
+        })
+    }
+
+    /// Momentum update for one face, with amplitude-dependent damping and a
+    /// sonic bound (the linearized equation has no limit of its own).
+    fn face_flow(&self, flow: f64, p_left: f64, p_right: f64, donor: &Volume, dt: f64) -> f64 {
+        let rho = (donor.mass / donor.geom).max(1e-6);
+        let u = flow / (rho * self.area);
+        let friction = PIPE_FRICTION + PIPE_TURB_FRICTION * u.abs() / self.diameter;
+        let damp = 1.0 - (friction * dt).min(1.0);
+        let f = (flow + self.area / self.dx * dt * (p_left - p_right)) * damp;
+        let sonic = rho * self.area * (GAMMA * R_AIR * donor.temperature()).sqrt();
+        f.clamp(-sonic, sonic)
+    }
+
+    /// Advance one step: `from` feeds the inlet, `to` receives the outlet
+    /// (accumulator deltas only; callers apply them). Cells are applied here.
+    /// Returns the outlet mass flow, kg/s, positive out.
+    pub fn step(&mut self, from: &mut Volume, to: &mut Volume, dt: f64) -> f64 {
+        let n = self.cells.len();
+        // Momentum first, from start-of-step pressures: dṁ/dt = A(p_L−p_R)/dx − f·ṁ.
+        self.flows[0] = self.face_flow(
+            self.flows[0],
+            from.pressure(),
+            self.cells[0].pressure(),
+            &self.cells[0],
+            dt,
+        );
+        for i in 1..n {
+            self.flows[i] = self.face_flow(
+                self.flows[i],
+                self.cells[i - 1].pressure(),
+                self.cells[i].pressure(),
+                &self.cells[i - 1],
+                dt,
+            );
+        }
+        self.flows[n] = self.face_flow(
+            self.flows[n],
+            self.cells[n - 1].pressure(),
+            to.pressure(),
+            &self.cells[n - 1],
+            dt,
+        );
+
+        // Then advect mass/energy/composition upwind along the face flows.
+        for i in 0..=n {
+            let dm = self.flows[i] * dt;
+            match (i, dm >= 0.0) {
+                (0, true) => transfer(from, &mut self.cells[0], dm),
+                (0, false) => transfer(&mut self.cells[0], from, -dm),
+                (i, true) if i == n => transfer(&mut self.cells[n - 1], to, dm),
+                (i, false) if i == n => transfer(to, &mut self.cells[n - 1], -dm),
+                (i, true) => {
+                    let (a, b) = self.cells.split_at_mut(i);
+                    transfer(&mut a[i - 1], &mut b[0], dm);
+                }
+                (i, false) => {
+                    let (a, b) = self.cells.split_at_mut(i);
+                    transfer(&mut b[0], &mut a[i - 1], -dm);
+                }
+            }
+        }
+
+        for cell in &mut self.cells {
+            let t = cell.temperature();
+            if t > PIPE_WALL_TEMP {
+                cell.add_heat(-PIPE_COOL_RATE * cell.mass * CV * (t - PIPE_WALL_TEMP) * dt);
+            }
+            cell.apply();
+        }
+        self.flows[n]
+    }
+
+    pub fn total_mass(&self) -> f64 {
+        self.cells.iter().map(|c| c.mass).sum()
+    }
+}
+
 fn transfer(from: &mut Volume, to: &mut Volume, dm: f64) {
     // Never move more than a fraction of the source in one step (stability guard).
     let dm = dm.min(0.25 * from.mass);
@@ -148,6 +268,42 @@ mod tests {
         let deep = orifice_mass_flow(P_ATM, T_ATM, 0.1 * P_ATM, a, 0.7);
         assert!(sub < more && more < choked);
         assert!((choked - deep).abs() / choked < 1e-6, "choked flow is flat");
+    }
+
+    #[test]
+    fn pipe_propagates_waves_at_sound_speed() {
+        let length = 1.0;
+        let mut pipe = Pipe::new(length, 0.05).unwrap();
+        let mut inlet = Volume::new_ambient(1.0);
+        let mut outlet = Volume::new_ambient(1.0);
+        // Pop the inlet cell +20 kPa and time the pulse's arrival at the far end.
+        let bump = 20_000.0 * pipe.cells[0].geom / (GAMMA - 1.0);
+        pipe.cells[0].energy += bump;
+
+        let dt = 1.0 / 48_000.0;
+        let mut peak_at = 0.0;
+        let mut peak_p = 0.0;
+        let last = pipe.cells.len() - 1;
+        let m0 = pipe.total_mass() + inlet.mass + outlet.mass;
+        for step in 0..400 {
+            pipe.step(&mut inlet, &mut outlet, dt);
+            inlet.apply();
+            outlet.apply();
+            let p = pipe.cells[last].pressure();
+            if p > peak_p {
+                peak_p = p;
+                peak_at = step as f64 * dt;
+            }
+        }
+        let mass = pipe.total_mass() + inlet.mass + outlet.mass;
+        assert!((mass - m0).abs() / m0 < 1e-9, "mass conserved");
+
+        let c = (GAMMA * R_AIR * T_ATM).sqrt(); // ≈ 343 m/s
+        let expected = length / c;
+        assert!(
+            (peak_at - expected).abs() < 0.4 * expected,
+            "pulse arrived at {peak_at:.4}s, expected ≈{expected:.4}s"
+        );
     }
 
     #[test]

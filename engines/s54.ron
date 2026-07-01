@@ -48,13 +48,19 @@ EngineConfig(
         banks: [
             (
                 cylinders: [0, 1, 2],
-                runner_volume_l: 2.0,
-                tailpipe_diameter_mm: 50.0,
+                collector_volume_l: 1.2,
+                pipe: (
+                    length_m: 2.6,
+                    diameter_mm: 50.0,
+                ),
             ),
             (
                 cylinders: [3, 4, 5],
-                runner_volume_l: 2.0,
-                tailpipe_diameter_mm: 50.0,
+                collector_volume_l: 1.2,
+                pipe: (
+                    length_m: 2.6,
+                    diameter_mm: 50.0,
+                ),
             ),
         ],
     ),

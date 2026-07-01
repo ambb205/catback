@@ -80,8 +80,16 @@ pub struct ExhaustConfig {
 pub struct ExhaustBankConfig {
     /// Cylinder indices (into `mechanism.cylinders`) feeding this bank.
     pub cylinders: Vec<usize>,
-    pub runner_volume_l: f64,
-    pub tailpipe_diameter_mm: f64,
+    /// Header-merge volume between the exhaust valves and the pipe.
+    pub collector_volume_l: f64,
+    /// The exhaust pipe proper — its length/diameter tune the resonances.
+    pub pipe: PipeConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PipeConfig {
+    pub length_m: f64,
+    pub diameter_mm: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -12,7 +12,6 @@ const WALL_TEMP: f64 = 450.0;
 const CHAMBER_COOL_RATE: f64 = 18.0;
 const PLENUM_COOL_RATE: f64 = 4.0;
 const THROTTLE_CD: f64 = 0.75;
-const TAILPIPE_CD: f64 = 0.72;
 const THROTTLE_SLEW: f64 = 8.0; // fraction per second, smooths input zipper
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -37,7 +36,7 @@ pub struct Gauges {
 
 struct ExhaustBank {
     collector: Volume,
-    tailpipe_area: f64,
+    pipe: gas::Pipe,
     cylinders: Vec<usize>,
 }
 
@@ -83,8 +82,8 @@ impl Engine {
         }
         let mut assigned = vec![false; n];
         for bank in &cfg.exhaust.banks {
-            if bank.runner_volume_l <= 0.0 {
-                return Err("runner volume must be positive".into());
+            if bank.collector_volume_l <= 0.0 {
+                return Err("collector volume must be positive".into());
             }
             for &ci in &bank.cylinders {
                 if ci >= n {
@@ -103,14 +102,13 @@ impl Engine {
             .banks
             .iter()
             .map(|b| {
-                let tail_d = b.tailpipe_diameter_mm / 1000.0;
-                ExhaustBank {
-                    collector: Volume::new_ambient(b.runner_volume_l / 1000.0),
-                    tailpipe_area: PI / 4.0 * tail_d * tail_d,
+                Ok(ExhaustBank {
+                    collector: Volume::new_ambient(b.collector_volume_l / 1000.0),
+                    pipe: gas::Pipe::new(b.pipe.length_m, b.pipe.diameter_mm / 1000.0)?,
                     cylinders: b.cylinders.clone(),
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
         let throttle_d = cfg.intake.throttle_diameter_mm / 1000.0;
         let chambers = (0..n)
             .map(|i| {
@@ -202,13 +200,7 @@ impl Engine {
                     );
                 }
             }
-            tail_flow += gas::exchange(
-                &mut bank.collector,
-                &mut self.ambient,
-                bank.tailpipe_area,
-                TAILPIPE_CD,
-                dt,
-            );
+            tail_flow += bank.pipe.step(&mut bank.collector, &mut self.ambient, dt);
         }
 
         // Combustion and wall heat loss.

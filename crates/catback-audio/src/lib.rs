@@ -62,6 +62,42 @@ fn build<T: SizedSample + FromSample<f32>>(
         .map_err(|e| e.to_string())
 }
 
+/// Turns raw tailpipe mass flow (kg/s) into a speaker-ready sample.
+///
+/// Two components: the DC-blocked flow itself (body/thump), and its time
+/// derivative (monopole radiation — far-field pressure goes as dQ/dt — which
+/// carries the brightness and rasp). Soft-clipped with tanh.
+pub struct ExhaustShaper {
+    dt: f32,
+    prev_flow: f32,
+    dc_x: f32,
+    dc_y: f32,
+}
+
+const GAIN_FLOW: f32 = 1.5;
+const GAIN_DERIV: f32 = 0.0006;
+const MASTER: f32 = 0.8;
+
+impl ExhaustShaper {
+    pub fn new(sim_rate: u32) -> Self {
+        Self {
+            dt: 1.0 / sim_rate as f32,
+            prev_flow: 0.0,
+            dc_x: 0.0,
+            dc_y: 0.0,
+        }
+    }
+
+    pub fn process(&mut self, flow_kg_s: f32) -> f32 {
+        let x = flow_kg_s * GAIN_FLOW;
+        self.dc_y = x - self.dc_x + 0.995 * self.dc_y;
+        self.dc_x = x;
+        let deriv = (flow_kg_s - self.prev_flow) / self.dt * GAIN_DERIV;
+        self.prev_flow = flow_kg_s;
+        (self.dc_y + deriv).tanh() * MASTER
+    }
+}
+
 /// Linear-interpolation resampler. Adequate for the skeleton; the engine
 /// signal has little content near Nyquist. Revisit if aliasing is audible.
 pub struct Resampler {

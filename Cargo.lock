@@ -620,6 +620,7 @@ dependencies = [
 name = "catback-sim"
 version = "0.1.0"
 dependencies = [
+ "catback-audio",
  "ron",
  "serde",
 ]

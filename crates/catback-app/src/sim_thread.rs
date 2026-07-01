@@ -3,7 +3,7 @@
 //! UI communication is a command channel in and a mutex'd snapshot out —
 //! nothing on the audio callback path ever locks.
 
-use catback_audio::Resampler;
+use catback_audio::{ExhaustShaper, Resampler};
 use catback_sim::{Engine, EngineConfig, Gauges, DT, SIM_RATE};
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
@@ -29,8 +29,6 @@ pub struct UiSnapshot {
     pub status: String,
 }
 
-pub const AUDIO_GAIN: f32 = 25.0;
-pub const AUDIO_MASTER: f32 = 0.8;
 const OUT_CHUNK: usize = 256;
 const SCOPE_LEN: usize = 1024;
 
@@ -45,7 +43,7 @@ pub fn spawn(
         .name("catback-sim".into())
         .spawn(move || {
             let mut rs = Resampler::new(SIM_RATE, out_rate);
-            let (mut dc_x, mut dc_y) = (0.0f32, 0.0f32);
+            let mut shaper = ExhaustShaper::new(SIM_RATE);
             let mut in_buf: Vec<f32> = Vec::new();
             let mut out_buf: Vec<f32> = Vec::new();
             let mut scope: VecDeque<f32> = VecDeque::with_capacity(SCOPE_LEN);
@@ -81,11 +79,7 @@ pub fn spawn(
                 in_buf.clear();
                 for _ in 0..n_in {
                     let flow = engine.step(DT) as f32;
-                    // Gain → DC block → soft clip. Keep in sync with thumper_run example.
-                    let x = flow * AUDIO_GAIN;
-                    dc_y = x - dc_x + 0.995 * dc_y;
-                    dc_x = x;
-                    in_buf.push(dc_y.tanh() * AUDIO_MASTER);
+                    in_buf.push(shaper.process(flow));
                 }
                 out_buf.clear();
                 rs.process(&in_buf, &mut out_buf);

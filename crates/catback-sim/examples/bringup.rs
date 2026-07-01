@@ -4,13 +4,11 @@
 //!
 //! Usage: cargo run -p catback-sim --example bringup [-- engines/s54.ron]
 
+use catback_audio::ExhaustShaper;
 use catback_sim::{Engine, EngineConfig, DT, SIM_RATE};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-
-const GAIN: f32 = 25.0;
-const MASTER: f32 = 0.8;
 
 fn main() {
     let path = std::env::args()
@@ -24,8 +22,9 @@ fn main() {
     println!("=== {} ===", engine.name);
 
     let mut samples: Vec<f32> = Vec::new();
-    let (mut dc_x, mut dc_y) = (0.0f32, 0.0f32);
+    let mut shaper = ExhaustShaper::new(SIM_RATE);
     let mut caught = false;
+    let (mut flow_peak, mut flow_rate_peak, mut flow_prev) = (0.0f64, 0.0f64, 0.0f64);
 
     let total = 8.0;
     let mut t = 0.0f64;
@@ -50,12 +49,10 @@ fn main() {
         };
 
         let flow = engine.step(DT);
-
-        // Same shaping as the app's sim thread: gain → DC-block → soft clip.
-        let x = flow as f32 * GAIN;
-        dc_y = x - dc_x + 0.995 * dc_y;
-        dc_x = x;
-        samples.push(dc_y.tanh() * MASTER);
+        flow_peak = flow.abs().max(flow_peak);
+        flow_rate_peak = ((flow - flow_prev) / DT).abs().max(flow_rate_peak);
+        flow_prev = flow;
+        samples.push(shaper.process(flow as f32));
 
         if t >= next_report {
             println!(
@@ -74,6 +71,7 @@ fn main() {
     let peak = samples.iter().fold(0.0f32, |a, &s| a.max(s.abs()));
     let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
     println!("audio: peak={peak:.3} rms={rms:.3}   compute RT/DT={rt:.3}");
+    println!("raw tailpipe: |flow| peak={flow_peak:.3} kg/s   |dflow/dt| peak={flow_rate_peak:.0} kg/s²");
     assert!(caught, "engine never caught — tuning needed");
     assert!(rt < 1.0, "sim is slower than real time (RT/DT={rt:.2})");
 
