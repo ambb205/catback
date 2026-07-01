@@ -42,6 +42,8 @@ struct ExhaustBank {
     primaries: Vec<(usize, gas::Pipe)>,
     collector: Volume,
     pipe: gas::Pipe,
+    /// Expansion chamber + exit tailpipe; `None` = straight pipe to ambient.
+    muffler: Option<(Volume, gas::Pipe)>,
 }
 
 /// A running engine: mechanism + fixed-wiring gas network + combustion.
@@ -131,6 +133,24 @@ impl Engine {
                         .collect::<Result<Vec<_>, String>>()?,
                     collector: Volume::new_ambient(b.collector_volume_l / 1000.0),
                     pipe: gas::Pipe::new(b.pipe.length_m, b.pipe.diameter_mm / 1000.0, q_charge)?,
+                    muffler: b
+                        .muffler
+                        .as_ref()
+                        .map(|m| {
+                            if m.volume_l <= 0.0 {
+                                return Err("muffler volume must be positive".to_string());
+                            }
+                            Ok((
+                                Volume::new_ambient(m.volume_l / 1000.0),
+                                gas::Pipe::new(
+                                    m.tailpipe.length_m,
+                                    m.tailpipe.diameter_mm / 1000.0,
+                                    q_charge,
+                                )?
+                                .with_friction_mult(1.0 + 9.0 * m.absorption.clamp(0.0, 1.0)),
+                            ))
+                        })
+                        .transpose()?,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -251,7 +271,17 @@ impl Engine {
                 primary.step(None, Some(&mut bank.collector), dt);
             }
             gas::afterburn(&mut bank.collector, self.combustion.q_per_kg(), dt);
-            tail_flow += bank.pipe.step(Some(&mut bank.collector), Some(&mut self.ambient), dt);
+            match &mut bank.muffler {
+                Some((chamber, tailpipe)) => {
+                    bank.pipe.step(Some(&mut bank.collector), Some(chamber), dt);
+                    gas::afterburn(chamber, self.combustion.q_per_kg(), dt);
+                    tail_flow += tailpipe.step(Some(chamber), Some(&mut self.ambient), dt);
+                }
+                None => {
+                    tail_flow +=
+                        bank.pipe.step(Some(&mut bank.collector), Some(&mut self.ambient), dt);
+                }
+            }
         }
 
         // Combustion and wall heat loss.
@@ -273,8 +303,9 @@ impl Engine {
                 ch.add_heat(-CHAMBER_COOL_RATE * ch.mass * gas::CV * (t - WALL_TEMP) * dt);
             }
         }
-        let plena = std::iter::once(&mut self.plenum)
-            .chain(self.banks.iter_mut().map(|b| &mut b.collector));
+        let plena = std::iter::once(&mut self.plenum).chain(self.banks.iter_mut().flat_map(|b| {
+            std::iter::once(&mut b.collector).chain(b.muffler.as_mut().map(|(v, _)| v))
+        }));
         for plenum in plena {
             let t = plenum.temperature();
             plenum.add_heat(-PLENUM_COOL_RATE * plenum.mass * gas::CV * (t - T_ATM) * dt);

@@ -3,7 +3,7 @@
 //! UI communication is a command channel in and a mutex'd snapshot out —
 //! nothing on the audio callback path ever locks.
 
-use catback_audio::{ExhaustChain, Resampler};
+use catback_audio::{AudioParams, ExhaustChain, Resampler};
 use catback_sim::{Engine, EngineConfig, Gauges, DT, SIM_RATE};
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
@@ -16,6 +16,8 @@ pub enum Command {
     Ignition(bool),
     Starter(bool),
     Dyno(f64),
+    /// Live audio-chain knob change from the cockpit.
+    Audio(AudioParams),
     /// New engine plus its ready-built presentation chain (the app resolves
     /// and loads the impulse response so this thread never touches disk).
     Load(Box<EngineConfig>, Box<ExhaustChain>),
@@ -60,6 +62,7 @@ pub fn spawn(
                         Command::Ignition(b) => engine.inputs.ignition = b,
                         Command::Starter(b) => engine.inputs.starter = b,
                         Command::Dyno(v) => engine.inputs.dyno_nm = v,
+                        Command::Audio(p) => chain.set_params(p),
                         Command::Load(cfg, new_chain) => match Engine::from_config(&cfg) {
                             Ok(mut fresh) => {
                                 fresh.carry_from(&engine);

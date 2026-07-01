@@ -122,6 +122,19 @@ pub struct ExhaustBankConfig {
     pub collector_volume_l: f64,
     /// The exhaust pipe proper — its length/diameter tune the resonances.
     pub pipe: PipeConfig,
+    /// Optional muffler at the end of the pipe; `None` is a straight pipe.
+    #[serde(default)]
+    pub muffler: Option<MufflerConfig>,
+}
+
+/// An expansion chamber plus exit tailpipe. The area mismatch reflects pulse
+/// energy (reactive silencing); `absorption` models packing that damps what's
+/// left (0 = empty chamber, 1 = heavily packed).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MufflerConfig {
+    pub volume_l: f64,
+    pub absorption: f64,
+    pub tailpipe: PipeConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

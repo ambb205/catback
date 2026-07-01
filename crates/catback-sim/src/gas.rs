@@ -129,6 +129,9 @@ pub struct Pipe {
     /// Heat released per kg of fresh charge that autoignites in a hot cell
     /// (decel pops and burble). Zero disables afterburn.
     q_afterburn: f64,
+    /// Scales the linear wall friction — >1 models absorptive packing
+    /// (muffler wool damping the waves without blocking mean flow).
+    friction_mult: f64,
 }
 
 /// Fresh charge sitting in gas hotter than this lights off.
@@ -172,7 +175,13 @@ impl Pipe {
             dx,
             diameter,
             q_afterburn,
+            friction_mult: 1.0,
         })
+    }
+
+    pub fn with_friction_mult(mut self, mult: f64) -> Self {
+        self.friction_mult = mult.max(0.1);
+        self
     }
 
     /// First cell — connect valves or orifices here when the inlet end is
@@ -192,7 +201,8 @@ impl Pipe {
     fn face_flow(&self, flow: f64, p_left: f64, p_right: f64, donor: &Volume, dt: f64) -> f64 {
         let rho = (donor.mass / donor.geom).max(1e-6);
         let u = flow / (rho * self.area);
-        let friction = PIPE_FRICTION + PIPE_TURB_FRICTION * u.abs() / self.diameter;
+        let friction =
+            PIPE_FRICTION * self.friction_mult + PIPE_TURB_FRICTION * u.abs() / self.diameter;
         let damp = 1.0 - (friction * dt).min(1.0);
         let f = (flow + self.area / self.dx * dt * (p_left - p_right)) * damp;
         let sonic = rho * self.area * (GAMMA * R_AIR * donor.temperature()).sqrt();

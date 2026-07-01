@@ -62,6 +62,14 @@ EngineConfig(
                     length_m: 2.4,
                     diameter_mm: 50.0,
                 ),
+                muffler: Some((
+                    volume_l: 12.0,
+                    absorption: 0.7,
+                    tailpipe: (
+                        length_m: 0.5,
+                        diameter_mm: 50.0,
+                    ),
+                )),
             ),
             (
                 cylinders: [3, 4, 5],
@@ -74,6 +82,14 @@ EngineConfig(
                     length_m: 2.4,
                     diameter_mm: 50.0,
                 ),
+                muffler: Some((
+                    volume_l: 12.0,
+                    absorption: 0.7,
+                    tailpipe: (
+                        length_m: 0.5,
+                        diameter_mm: 50.0,
+                    ),
+                )),
             ),
         ],
     ),
@@ -95,7 +111,7 @@ EngineConfig(
     audio: (
         impulse_response: Some("assets/IMreverbs/Parking Garage.wav"),
         convolution: 0.6,
-        volume: 1.0,
+        volume: 1.8,
         lf_noise: 0.1,
         hf_noise: 0.16,
         brightness: 1.2,

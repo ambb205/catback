@@ -37,6 +37,10 @@ _Avoid_: header tube
 The per-cylinder intake Pipe from the plenum to the intake valve (closed end).
 _Avoid_: intake tract
 
+**Muffler**:
+An expansion-chamber Volume plus exit tailpipe Pipe at the end of an Exhaust Bank. Reflects pulse energy by area mismatch; its absorption models packing that damps the rest.
+_Avoid_: silencer
+
 **Exhaust Bank**:
 A group of Chambers whose exhaust valves feed one shared collector Volume and tailpipe. The firing spacing *within* a bank shapes the exhaust character (uneven spacing is the crossplane-V8 rumble).
 _Avoid_: header, manifold (as the general term)

@@ -149,6 +149,11 @@ impl ExhaustChain {
         self.conv.is_some()
     }
 
+    /// Live-update the mix knobs (the IR itself only changes on reload).
+    pub fn set_params(&mut self, params: AudioParams) {
+        self.params = params;
+    }
+
     fn white(&mut self) -> f32 {
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 17;

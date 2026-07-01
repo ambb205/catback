@@ -1,6 +1,7 @@
 //! The cockpit: custom-painted retro gauges, LEDs and oscilloscope on egui.
 
 use crate::sim_thread::UiSnapshot;
+use catback_audio::AudioParams;
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Sense, Shape, Stroke, Ui, Vec2,
 };
@@ -19,6 +20,8 @@ pub struct Controls {
     pub ignition: bool,
     pub starter: bool,
     pub dyno: f32,
+    pub audio: AudioParams,
+    pub audio_changed: bool,
 }
 
 impl Default for Controls {
@@ -28,6 +31,8 @@ impl Default for Controls {
             ignition: false,
             starter: false,
             dyno: 0.0,
+            audio: AudioParams::default(),
+            audio_changed: false,
         }
     }
 }
@@ -58,8 +63,73 @@ pub fn draw(
                 side_panel(ui, snap, controls);
             });
             ui.add_space(12.0);
-            scope(ui, &snap.scope);
+            ui.horizontal(|ui| {
+                let scope_w = (ui.available_width() - 300.0).max(300.0);
+                scope(ui, &snap.scope, scope_w);
+                audio_panel(ui, controls);
+            });
         });
+}
+
+/// Ange-style audio post cluster: five drag-to-adjust knobs.
+fn audio_panel(ui: &mut Ui, controls: &mut Controls) {
+    ui.vertical(|ui| {
+        ui.label(mono("AUDIO", 12.0, DIM));
+        let a = &mut controls.audio;
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed |= knob(ui, "VOL", &mut a.volume, 0.0, 2.0);
+            changed |= knob(ui, "CONV", &mut a.convolution, 0.0, 1.0);
+            changed |= knob(ui, "BRT", &mut a.brightness, 0.0, 2.0);
+        });
+        ui.horizontal(|ui| {
+            changed |= knob(ui, "~LF", &mut a.lf_noise, 0.0, 0.5);
+            changed |= knob(ui, "~HF", &mut a.hf_noise, 0.0, 0.5);
+        });
+        controls.audio_changed |= changed;
+    });
+}
+
+/// Small gauge that adjusts by vertical drag. Returns true when changed.
+fn knob(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32) -> bool {
+    let size = 64.0;
+    let (resp, p) = ui.allocate_painter(Vec2::splat(size), Sense::drag());
+    let mut changed = false;
+    if resp.dragged() {
+        *value = (*value - resp.drag_delta().y * (max - min) / 120.0).clamp(min, max);
+        changed = true;
+    }
+    let rect = resp.rect;
+    p.rect_filled(rect, CornerRadius::same(6), PANEL);
+    let c = rect.center() + vec2(0.0, 2.0);
+    let r = size * 0.30;
+    let ang = |t: f32| 0.75 * std::f32::consts::PI + t * 1.5 * std::f32::consts::PI;
+    let dir = |a: f32| vec2(a.cos(), a.sin());
+    for i in 0..=8 {
+        let a = ang(i as f32 / 8.0);
+        p.line_segment(
+            [c + dir(a) * (r * 0.85), c + dir(a) * r],
+            Stroke::new(1.0, DIM),
+        );
+    }
+    let t = ((*value - min) / (max - min)).clamp(0.0, 1.0);
+    let a = ang(t);
+    p.line_segment([c, c + dir(a) * (r * 0.8)], Stroke::new(2.0, NEEDLE));
+    p.text(
+        pos2(rect.center().x, rect.top() + 8.0),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::monospace(9.0),
+        if resp.hovered() { TEXT } else { DIM },
+    );
+    p.text(
+        pos2(rect.center().x, rect.bottom() - 8.0),
+        Align2::CENTER_CENTER,
+        format!("{value:.2}"),
+        FontId::monospace(9.0),
+        TEXT,
+    );
+    changed
 }
 
 fn header(ui: &mut Ui, snap: &UiSnapshot, status: &str) {
@@ -180,8 +250,7 @@ fn gauge(
     );
 }
 
-fn scope(ui: &mut Ui, samples: &[f32]) {
-    let w = ui.available_width();
+fn scope(ui: &mut Ui, samples: &[f32], w: f32) {
     let (resp, p) = ui.allocate_painter(vec2(w, 150.0), Sense::hover());
     let rect = resp.rect;
     p.rect_filled(rect, CornerRadius::same(8), PANEL);

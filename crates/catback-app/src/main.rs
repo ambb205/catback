@@ -50,18 +50,23 @@ fn engines_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../engines")
 }
 
-/// Build the presentation chain for a config, loading its impulse response.
-/// IR paths are workspace-root-relative; falls back to resolving beside the
-/// engine file's parent. Returns the chain plus a status note.
-fn build_chain(cfg: &EngineConfig, engine_path: &Path) -> (ExhaustChain, String) {
+fn params_from(cfg: &EngineConfig) -> AudioParams {
     let a = &cfg.audio;
-    let params = AudioParams {
+    AudioParams {
         volume: a.volume as f32,
         convolution: a.convolution as f32,
         lf_noise: a.lf_noise as f32,
         hf_noise: a.hf_noise as f32,
         brightness: a.brightness as f32,
-    };
+    }
+}
+
+/// Build the presentation chain for a config, loading its impulse response.
+/// IR paths are workspace-root-relative; falls back to resolving beside the
+/// engine file's parent. Returns the chain plus a status note.
+fn build_chain(cfg: &EngineConfig, engine_path: &Path) -> (ExhaustChain, String) {
+    let params = params_from(cfg);
+    let a = &cfg.audio;
     let Some(rel) = &a.impulse_response else {
         return (ExhaustChain::new(SIM_RATE, params, None), "dry (no IR)".into());
     };
@@ -106,6 +111,8 @@ impl App {
         sim_thread::spawn(engine, chain, producer, audio.sample_rate, rx, shared.clone());
         let (watcher, watch_rx) = hotreload::watch(&dir).context("watch engines dir")?;
 
+        let mut controls = Controls::default();
+        controls.audio = params_from(&cfg);
         Ok(Self {
             shared,
             tx,
@@ -114,7 +121,7 @@ impl App {
             watch_rx,
             pending_reload: None,
             status: format!("loaded {name} · {chain_note}"),
-            controls: Controls::default(),
+            controls,
             torque_scale: 80.0,
         })
     }
@@ -129,6 +136,7 @@ impl App {
                 match EngineConfig::load(&path) {
                     Ok(cfg) => {
                         let (chain, chain_note) = build_chain(&cfg, &path);
+                        self.controls.audio = params_from(&cfg);
                         let _ = self.tx.send(Command::Load(Box::new(cfg), Box::new(chain)));
                         self.status = format!(
                             "reloading {} · {chain_note}",
@@ -162,6 +170,10 @@ impl App {
         let _ = self.tx.send(Command::Starter(self.controls.starter));
         let _ = self.tx.send(Command::Ignition(self.controls.ignition));
         let _ = self.tx.send(Command::Dyno(self.controls.dyno as f64));
+        if self.controls.audio_changed {
+            let _ = self.tx.send(Command::Audio(self.controls.audio));
+            self.controls.audio_changed = false;
+        }
     }
 }
 
