@@ -4,7 +4,7 @@
 //!
 //! Usage: cargo run -p catback-sim --example bringup [-- engines/s54.ron]
 
-use catback_audio::ExhaustShaper;
+use catback_audio::{AudioParams, ExhaustChain};
 use catback_sim::{Engine, EngineConfig, DT, SIM_RATE};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,8 +21,33 @@ fn main() {
     let mut engine = Engine::from_config(&cfg).expect("build engine");
     println!("=== {} ===", engine.name);
 
+    let params = AudioParams {
+        volume: cfg.audio.volume as f32,
+        convolution: cfg.audio.convolution as f32,
+        lf_noise: cfg.audio.lf_noise as f32,
+        hf_noise: cfg.audio.hf_noise as f32,
+        brightness: cfg.audio.brightness as f32,
+    };
+    let ir = cfg.audio.impulse_response.as_ref().and_then(|rel| {
+        let root = path.parent().and_then(|p| p.parent()).unwrap_or(Path::new("."));
+        let ir_path = if Path::new(rel).is_file() {
+            PathBuf::from(rel)
+        } else {
+            root.join(rel)
+        };
+        match catback_audio::load_ir_wav(&ir_path, SIM_RATE) {
+            Ok(ir) => {
+                println!("impulse response: {} ({} samples)", ir_path.display(), ir.len());
+                Some(ir)
+            }
+            Err(e) => {
+                println!("IR ERROR ({e}) — running dry");
+                None
+            }
+        }
+    });
+    let mut shaper = ExhaustChain::new(SIM_RATE, params, ir.as_deref());
     let mut samples: Vec<f32> = Vec::new();
-    let mut shaper = ExhaustShaper::new(SIM_RATE);
     let mut caught = false;
     let (mut flow_peak, mut flow_rate_peak, mut flow_prev) = (0.0f64, 0.0f64, 0.0f64);
 

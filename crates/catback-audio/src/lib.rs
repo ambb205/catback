@@ -1,6 +1,11 @@
 //! Real-time audio output: lock-free ring buffer into a cpal stream, plus the
-//! sim-rate → device-rate resampler. The sim thread produces; the audio
-//! callback consumes; underruns play silence.
+//! sim-rate → device-rate resampler and the exhaust presentation chain
+//! (noise, filters, impulse-response convolution). The sim thread produces;
+//! the audio callback consumes; underruns play silence.
+
+mod convolver;
+
+pub use convolver::Convolver;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
@@ -62,40 +67,175 @@ fn build<T: SizedSample + FromSample<f32>>(
         .map_err(|e| e.to_string())
 }
 
-/// Turns raw tailpipe mass flow (kg/s) into a speaker-ready sample.
+/// Mix/character knobs for the presentation chain, set per engine config.
+#[derive(Clone, Copy, Debug)]
+pub struct AudioParams {
+    pub volume: f32,
+    /// Impulse-response wet mix, 0 (dry) .. 1 (fully convolved).
+    pub convolution: f32,
+    pub lf_noise: f32,
+    pub hf_noise: f32,
+    /// Scales the dQ/dt radiation term (rasp/edge).
+    pub brightness: f32,
+}
+
+impl Default for AudioParams {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            convolution: 0.65,
+            lf_noise: 0.15,
+            hf_noise: 0.1,
+            brightness: 1.0,
+        }
+    }
+}
+
+/// Turns raw tailpipe mass flow (kg/s) into a speaker-ready sample:
 ///
-/// Two components: the DC-blocked flow itself (body/thump), and its time
-/// derivative (monopole radiation — far-field pressure goes as dQ/dt — which
-/// carries the brightness and rasp). Soft-clipped with tanh.
-pub struct ExhaustShaper {
+/// body (DC-blocked flow) + brightness (band-limited dQ/dt radiation term)
+/// + turbulence noise (LF rumble / HF hiss, amplitude-modulated by flow)
+/// → tanh soft clip → output low-pass → impulse-response convolution mix.
+pub struct ExhaustChain {
+    params: AudioParams,
     dt: f32,
     prev_flow: f32,
     dc_x: f32,
     dc_y: f32,
+    bright_lp: f32,
+    flow_env: f32,
+    rng: u32,
+    noise_lf: f32,
+    noise_hf_lp: f32,
+    out_lp: f32,
+    conv: Option<Convolver>,
 }
 
 const GAIN_FLOW: f32 = 1.5;
 const GAIN_DERIV: f32 = 0.0006;
 const MASTER: f32 = 0.8;
+const LF_NOISE_SCALE: f32 = 20.0;
+const HF_NOISE_SCALE: f32 = 3.0;
+/// One-pole coefficients (per 48 kHz sample): brightness LP ~5 kHz, flow
+/// envelope ~20 Hz, LF noise LP ~250 Hz, HF noise split ~1.5 kHz, output ~9 kHz.
+const A_BRIGHT: f32 = 0.48;
+const A_ENV: f32 = 0.0026;
+const A_NOISE_LF: f32 = 0.032;
+const A_NOISE_HF: f32 = 0.18;
+const A_OUT: f32 = 0.69;
 
-impl ExhaustShaper {
-    pub fn new(sim_rate: u32) -> Self {
+/// Convolution block size at the sim rate (~5 ms latency).
+pub const CONV_BLOCK: usize = 256;
+
+impl ExhaustChain {
+    pub fn new(sim_rate: u32, params: AudioParams, ir: Option<&[f32]>) -> Self {
         Self {
+            params,
             dt: 1.0 / sim_rate as f32,
             prev_flow: 0.0,
             dc_x: 0.0,
             dc_y: 0.0,
+            bright_lp: 0.0,
+            flow_env: 0.0,
+            rng: 0x2545_F491,
+            noise_lf: 0.0,
+            noise_hf_lp: 0.0,
+            out_lp: 0.0,
+            conv: ir.and_then(|ir| Convolver::new(ir, CONV_BLOCK)),
         }
+    }
+
+    pub fn has_ir(&self) -> bool {
+        self.conv.is_some()
+    }
+
+    fn white(&mut self) -> f32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        self.rng as f32 / u32::MAX as f32 * 2.0 - 1.0
     }
 
     pub fn process(&mut self, flow_kg_s: f32) -> f32 {
         let x = flow_kg_s * GAIN_FLOW;
         self.dc_y = x - self.dc_x + 0.995 * self.dc_y;
         self.dc_x = x;
+
         let deriv = (flow_kg_s - self.prev_flow) / self.dt * GAIN_DERIV;
         self.prev_flow = flow_kg_s;
-        (self.dc_y + deriv).tanh() * MASTER
+        self.bright_lp += (deriv - self.bright_lp) * A_BRIGHT;
+        let bright = self.bright_lp * self.params.brightness;
+
+        self.flow_env += (flow_kg_s.abs() - self.flow_env) * A_ENV;
+        let w = self.white();
+        self.noise_lf += (w - self.noise_lf) * A_NOISE_LF;
+        self.noise_hf_lp += (w - self.noise_hf_lp) * A_NOISE_HF;
+        let hf = w - self.noise_hf_lp;
+        let noise = (self.noise_lf * self.params.lf_noise * LF_NOISE_SCALE
+            + hf * self.params.hf_noise * HF_NOISE_SCALE)
+            * self.flow_env;
+
+        let soft = (self.dc_y + bright + noise).tanh();
+        self.out_lp += (soft - self.out_lp) * A_OUT;
+
+        let mut y = self.out_lp;
+        if let Some(conv) = &mut self.conv {
+            let wet = conv.process(y);
+            let mix = self.params.convolution.clamp(0.0, 1.0);
+            y = y * (1.0 - mix) + wet * mix;
+        }
+        // Soft limiter: IR early reflections can stack hot on pops.
+        (y * MASTER * self.params.volume).tanh()
     }
+}
+
+/// Load an impulse response WAV: mono-ized, resampled to `target_rate`,
+/// truncated to a sane length with a fade to keep convolution cost bounded.
+pub fn load_ir_wav(path: &std::path::Path, target_rate: u32) -> Result<Vec<f32>, String> {
+    const MAX_SECONDS: usize = 3;
+    let mut reader = hound::WavReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let spec = reader.spec();
+    let channels = spec.channels.max(1) as usize;
+
+    let interleaved: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader
+            .samples::<f32>()
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?,
+        hound::SampleFormat::Int => {
+            let norm = 1.0 / (1i64 << (spec.bits_per_sample - 1)) as f32;
+            reader
+                .samples::<i32>()
+                .map(|s| s.map(|v| v as f32 * norm))
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?
+        }
+    };
+    let mut mono: Vec<f32> = interleaved
+        .chunks(channels)
+        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+        .collect();
+
+    if spec.sample_rate != target_rate {
+        let mut rs = Resampler::new(spec.sample_rate, target_rate);
+        let mut out = Vec::with_capacity(mono.len() * 2);
+        rs.process(&mono, &mut out);
+        mono = out;
+    }
+
+    let max_len = MAX_SECONDS * target_rate as usize;
+    if mono.len() > max_len {
+        mono.truncate(max_len);
+        let fade = 2048.min(mono.len());
+        let n = mono.len();
+        for i in 0..fade {
+            mono[n - fade + i] *= 1.0 - i as f32 / fade as f32;
+        }
+    }
+    if mono.is_empty() {
+        return Err(format!("{}: empty impulse response", path.display()));
+    }
+    Ok(mono)
 }
 
 /// Linear-interpolation resampler. Adequate for the skeleton; the engine

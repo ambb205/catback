@@ -5,10 +5,11 @@ mod hotreload;
 mod sim_thread;
 
 use anyhow::{anyhow, Context};
-use catback_sim::{Engine, EngineConfig};
+use catback_audio::{AudioParams, ExhaustChain};
+use catback_sim::{Engine, EngineConfig, SIM_RATE};
 use cockpit::Controls;
 use sim_thread::{Command, UiSnapshot};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -49,6 +50,43 @@ fn engines_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../engines")
 }
 
+/// Build the presentation chain for a config, loading its impulse response.
+/// IR paths are workspace-root-relative; falls back to resolving beside the
+/// engine file's parent. Returns the chain plus a status note.
+fn build_chain(cfg: &EngineConfig, engine_path: &Path) -> (ExhaustChain, String) {
+    let a = &cfg.audio;
+    let params = AudioParams {
+        volume: a.volume as f32,
+        convolution: a.convolution as f32,
+        lf_noise: a.lf_noise as f32,
+        hf_noise: a.hf_noise as f32,
+        brightness: a.brightness as f32,
+    };
+    let Some(rel) = &a.impulse_response else {
+        return (ExhaustChain::new(SIM_RATE, params, None), "dry (no IR)".into());
+    };
+    let candidate = PathBuf::from(rel);
+    let path = if candidate.is_file() {
+        candidate
+    } else {
+        engine_path
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|root| root.join(rel))
+            .unwrap_or(candidate)
+    };
+    match catback_audio::load_ir_wav(&path, SIM_RATE) {
+        Ok(ir) => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            (ExhaustChain::new(SIM_RATE, params, Some(&ir)), format!("IR: {name}"))
+        }
+        Err(e) => (
+            ExhaustChain::new(SIM_RATE, params, None),
+            format!("IR ERROR ({e}) — running dry"),
+        ),
+    }
+}
+
 impl App {
     fn new() -> anyhow::Result<Self> {
         let dir = engines_dir();
@@ -60,11 +98,12 @@ impl App {
             .map_err(|e| anyhow!("{}: {e}", path.display()))?;
         let engine = Engine::from_config(&cfg).map_err(|e| anyhow!(e))?;
         let name = engine.name.clone();
+        let (chain, chain_note) = build_chain(&cfg, &path);
 
         let (audio, producer) = catback_audio::start(4096).map_err(|e| anyhow!(e))?;
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Mutex::new(UiSnapshot::default()));
-        sim_thread::spawn(engine, producer, audio.sample_rate, rx, shared.clone());
+        sim_thread::spawn(engine, chain, producer, audio.sample_rate, rx, shared.clone());
         let (watcher, watch_rx) = hotreload::watch(&dir).context("watch engines dir")?;
 
         Ok(Self {
@@ -74,7 +113,7 @@ impl App {
             _watcher: watcher,
             watch_rx,
             pending_reload: None,
-            status: format!("loaded {name}"),
+            status: format!("loaded {name} · {chain_note}"),
             controls: Controls::default(),
             torque_scale: 80.0,
         })
@@ -89,9 +128,10 @@ impl App {
             if at.elapsed() > Duration::from_millis(150) {
                 match EngineConfig::load(&path) {
                     Ok(cfg) => {
-                        let _ = self.tx.send(Command::Load(Box::new(cfg)));
+                        let (chain, chain_note) = build_chain(&cfg, &path);
+                        let _ = self.tx.send(Command::Load(Box::new(cfg), Box::new(chain)));
                         self.status = format!(
-                            "reloading {}",
+                            "reloading {} · {chain_note}",
                             path.file_name().unwrap_or_default().to_string_lossy()
                         );
                     }

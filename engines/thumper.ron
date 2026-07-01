@@ -73,4 +73,12 @@ EngineConfig(
         torque_nm: 32.0,
         max_rpm: 450.0,
     ),
+    audio: (
+        impulse_response: Some("assets/IMreverbs/Nice Drum Room.wav"),
+        convolution: 0.6,
+        volume: 1.0,
+        lf_noise: 0.12,
+        hf_noise: 0.14,
+        brightness: 1.1,
+    ),
 )

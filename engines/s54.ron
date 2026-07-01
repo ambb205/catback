@@ -92,4 +92,12 @@ EngineConfig(
         torque_nm: 150.0,
         max_rpm: 400.0,
     ),
+    audio: (
+        impulse_response: Some("assets/IMreverbs/Parking Garage.wav"),
+        convolution: 0.6,
+        volume: 1.0,
+        lf_noise: 0.1,
+        hf_noise: 0.16,
+        brightness: 1.2,
+    ),
 )

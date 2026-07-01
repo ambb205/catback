@@ -3,7 +3,7 @@
 //! UI communication is a command channel in and a mutex'd snapshot out —
 //! nothing on the audio callback path ever locks.
 
-use catback_audio::{ExhaustShaper, Resampler};
+use catback_audio::{ExhaustChain, Resampler};
 use catback_sim::{Engine, EngineConfig, Gauges, DT, SIM_RATE};
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
@@ -16,7 +16,9 @@ pub enum Command {
     Ignition(bool),
     Starter(bool),
     Dyno(f64),
-    Load(Box<EngineConfig>),
+    /// New engine plus its ready-built presentation chain (the app resolves
+    /// and loads the impulse response so this thread never touches disk).
+    Load(Box<EngineConfig>, Box<ExhaustChain>),
 }
 
 #[derive(Clone, Default)]
@@ -34,6 +36,7 @@ const SCOPE_LEN: usize = 1024;
 
 pub fn spawn(
     mut engine: Engine,
+    mut chain: ExhaustChain,
     mut producer: rtrb::Producer<f32>,
     out_rate: u32,
     rx: Receiver<Command>,
@@ -43,7 +46,6 @@ pub fn spawn(
         .name("catback-sim".into())
         .spawn(move || {
             let mut rs = Resampler::new(SIM_RATE, out_rate);
-            let mut shaper = ExhaustShaper::new(SIM_RATE);
             let mut in_buf: Vec<f32> = Vec::new();
             let mut out_buf: Vec<f32> = Vec::new();
             let mut scope: VecDeque<f32> = VecDeque::with_capacity(SCOPE_LEN);
@@ -58,10 +60,11 @@ pub fn spawn(
                         Command::Ignition(b) => engine.inputs.ignition = b,
                         Command::Starter(b) => engine.inputs.starter = b,
                         Command::Dyno(v) => engine.inputs.dyno_nm = v,
-                        Command::Load(cfg) => match Engine::from_config(&cfg) {
+                        Command::Load(cfg, new_chain) => match Engine::from_config(&cfg) {
                             Ok(mut fresh) => {
                                 fresh.carry_from(&engine);
                                 engine = fresh;
+                                chain = *new_chain;
                                 status = format!("hot-reloaded: {}", engine.name);
                             }
                             Err(e) => status = format!("CONFIG ERROR: {e}"),
@@ -79,7 +82,7 @@ pub fn spawn(
                 in_buf.clear();
                 for _ in 0..n_in {
                     let flow = engine.step(DT) as f32;
-                    in_buf.push(shaper.process(flow));
+                    in_buf.push(chain.process(flow));
                 }
                 out_buf.clear();
                 rs.process(&in_buf, &mut out_buf);

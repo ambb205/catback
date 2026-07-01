@@ -16,6 +16,37 @@ pub struct EngineConfig {
     pub ignition: IgnitionConfig,
     pub fuel: FuelConfig,
     pub starter: StarterConfig,
+    /// Presentation-chain settings (consumed by the app, not the sim).
+    #[serde(default)]
+    pub audio: AudioConfig,
+}
+
+/// How the engine is *heard*: noise mix, brightness, and the impulse
+/// response it is "recorded" through. The sim itself never reads this.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    /// Path to an impulse-response WAV, relative to the workspace root.
+    pub impulse_response: Option<String>,
+    /// IR wet mix, 0..1.
+    pub convolution: f64,
+    pub volume: f64,
+    pub lf_noise: f64,
+    pub hf_noise: f64,
+    pub brightness: f64,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            impulse_response: None,
+            convolution: 0.65,
+            volume: 1.0,
+            lf_noise: 0.15,
+            hf_noise: 0.1,
+            brightness: 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
