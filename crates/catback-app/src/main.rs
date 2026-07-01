@@ -108,7 +108,8 @@ impl App {
         let name = engine.name.clone();
         let (chain, chain_note) = build_chain(&cfg, &path);
 
-        let (audio, producer) = catback_audio::start(4096).map_err(|e| anyhow!(e))?;
+        let (audio, producer) =
+            catback_audio::start(4096, SIM_RATE).map_err(|e| anyhow!(e))?;
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Mutex::new(UiSnapshot::default()));
         sim_thread::spawn(engine, chain, producer, audio.sample_rate, rx, shared.clone());

@@ -137,13 +137,20 @@ pub struct Pipe {
 /// Fresh charge sitting in gas hotter than this lights off.
 const AFTERBURN_TEMP: f64 = 850.0;
 /// Fraction of a cell's fresh charge consumed per second once burning.
-const AFTERBURN_RATE: f64 = 400.0;
+const AFTERBURN_RATE: f64 = 80.0;
+/// Afterburn stops feeding a cell past this — an open flame front can't hold
+/// a small pipe cell at combustion-chamber temperatures.
+const AFTERBURN_T_CAP: f64 = 2300.0;
 
 /// Autoignition of unburned charge in a hot volume (exhaust afterfire).
 pub fn afterburn(v: &mut Volume, q_per_kg: f64, dt: f64) {
-    if q_per_kg > 0.0 && v.fresh > 1e-9 && v.temperature() > AFTERBURN_TEMP {
-        let dm = v.fresh * (AFTERBURN_RATE * dt).min(1.0);
-        v.burn_fresh(dm, q_per_kg);
+    if q_per_kg > 0.0 && v.fresh > 1e-9 {
+        let t = v.temperature();
+        if t > AFTERBURN_TEMP && t < AFTERBURN_T_CAP {
+            let dm = v.fresh * (AFTERBURN_RATE * dt).min(1.0);
+            let dm_cap = v.mass * CV * (AFTERBURN_T_CAP - t) / q_per_kg;
+            v.burn_fresh(dm.min(dm_cap.max(0.0)), q_per_kg);
+        }
     }
 }
 
@@ -156,6 +163,11 @@ const PIPE_FRICTION: f64 = 30.0;
 /// resonances from building to unphysical amplitudes while leaving
 /// small-signal acoustics almost untouched (Darcy f_D ≈ 0.04).
 const PIPE_TURB_FRICTION: f64 = 0.02;
+/// Artificial viscosity on face flows. The discrete ladder disperses waves
+/// near its ~5–6 kHz cutoff, and sharp blowdown edges at high rpm ring there
+/// inharmonically (audible screech); this diffusion kills grid-scale modes
+/// while leaving the audible band essentially untouched. Stability: < 0.25.
+const PIPE_VISCOSITY: f64 = 0.18;
 /// Exhaust pipes run hot; cells cool gently toward this, not ambient.
 const PIPE_WALL_TEMP: f64 = 500.0;
 const PIPE_COOL_RATE: f64 = 2.0;
@@ -246,6 +258,16 @@ impl Pipe {
             ),
             None => 0.0,
         };
+
+        // Smooth grid-scale ripple out of the interior faces (see PIPE_VISCOSITY).
+        if n >= 2 {
+            let mut prev = self.flows[0];
+            for i in 1..n {
+                let cur = self.flows[i];
+                self.flows[i] = cur + PIPE_VISCOSITY * (prev - 2.0 * cur + self.flows[i + 1]);
+                prev = cur;
+            }
+        }
 
         // Then advect mass/energy/composition upwind along the face flows.
         if let Some(from) = from.as_deref_mut() {

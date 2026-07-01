@@ -103,6 +103,10 @@ pub struct Engine {
 
     pub inputs: Inputs,
     throttle_actual: f64,
+    /// Deceleration fuel cutoff (DFCO): closed throttle at speed = no fuel,
+    /// like any EFI car. Without it every overrun cycle pumps combustible
+    /// mixture into the hot exhaust and decel becomes a continuous explosion.
+    fuel_cut: bool,
     torque_ema: f64,
 }
 
@@ -219,6 +223,7 @@ impl Engine {
             rev_limit_rpm: cfg.ignition.rev_limit_rpm,
             inputs: Inputs::default(),
             throttle_actual: 0.0,
+            fuel_cut: false,
             torque_ema: 0.0,
             mech,
         })
@@ -243,9 +248,22 @@ impl Engine {
         self.throttle_actual +=
             (self.inputs.throttle.clamp(0.0, 1.0) - self.throttle_actual).clamp(-slew, slew);
 
-        // Ambient is an infinite reservoir of fresh charge (premixed-charge assumption).
+        // DFCO with hysteresis: cut fuel on closed-throttle overrun, resume on
+        // throttle or as rpm falls toward idle (which is where the light,
+        // sporadic re-light pops belong).
+        let rpm = self.rpm();
+        if self.fuel_cut {
+            if self.throttle_actual > 0.05 || rpm < 1500.0 {
+                self.fuel_cut = false;
+            }
+        } else if self.throttle_actual < 0.02 && rpm > 2200.0 {
+            self.fuel_cut = true;
+        }
+
+        // Ambient is an infinite reservoir; inflow is combustible premixed
+        // charge only when fueling (premixed-charge assumption + DFCO).
         self.ambient = Volume::new_ambient(1000.0);
-        self.ambient.fresh = self.ambient.mass;
+        self.ambient.fresh = if self.fuel_cut { 0.0 } else { self.ambient.mass };
 
         let theta_prev = self.theta;
 

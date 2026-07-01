@@ -17,14 +17,32 @@ pub struct AudioOutput {
 
 /// Open the default output device and start a stream fed by the returned producer.
 /// `ring_frames` bounds the buffered audio (and therefore the output latency).
-pub fn start(ring_frames: usize) -> Result<(AudioOutput, rtrb::Producer<f32>), String> {
+/// If the device supports `preferred_rate`, use it — running the stream at the
+/// sim rate makes the resampler a passthrough (no aliasing possible).
+pub fn start(
+    ring_frames: usize,
+    preferred_rate: u32,
+) -> Result<(AudioOutput, rtrb::Producer<f32>), String> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
         .ok_or("no audio output device")?;
-    let config = device
+    let mut config = device
         .default_output_config()
         .map_err(|e| format!("no default output config: {e}"))?;
+    if config.sample_rate() != preferred_rate {
+        if let Ok(supported) = device.supported_output_configs() {
+            for range in supported {
+                if range.sample_format() == config.sample_format()
+                    && range.min_sample_rate() <= preferred_rate
+                    && range.max_sample_rate() >= preferred_rate
+                {
+                    config = range.with_sample_rate(preferred_rate);
+                    break;
+                }
+            }
+        }
+    }
     let sample_rate = config.sample_rate();
 
     let (producer, consumer) = rtrb::RingBuffer::<f32>::new(ring_frames);
@@ -103,26 +121,35 @@ pub struct ExhaustChain {
     dc_x: f32,
     dc_y: f32,
     bright_lp: f32,
-    flow_env: f32,
+    /// Slow mean-flow tracker; noise rides the *pulsation* around it, so
+    /// steady flow makes no noise (a mean-flow-scaled version whooshed like
+    /// wind whenever the throttle opened).
+    flow_dc: f32,
+    noise_env: f32,
     rng: u32,
     noise_lf: f32,
     noise_hf_lp: f32,
     out_lp: f32,
+    out_lp2: f32,
     conv: Option<Convolver>,
 }
 
 const GAIN_FLOW: f32 = 1.5;
 const GAIN_DERIV: f32 = 0.0006;
-const MASTER: f32 = 0.8;
-const LF_NOISE_SCALE: f32 = 20.0;
-const HF_NOISE_SCALE: f32 = 3.0;
-/// One-pole coefficients (per 48 kHz sample): brightness LP ~5 kHz, flow
-/// envelope ~20 Hz, LF noise LP ~250 Hz, HF noise split ~1.5 kHz, output ~9 kHz.
-const A_BRIGHT: f32 = 0.48;
-const A_ENV: f32 = 0.0026;
+const MASTER: f32 = 0.65;
+const LF_NOISE_SCALE: f32 = 10.0;
+const HF_NOISE_SCALE: f32 = 1.5;
+/// One-pole coefficients (per 48 kHz sample): brightness LP ~3.5 kHz, mean
+/// flow ~5 Hz, pulsation envelope ~400 Hz (fast enough to burst per blowdown),
+/// LF noise LP ~250 Hz, HF noise split ~1.5 kHz, output ~7.5 kHz ×2 poles.
+const A_BRIGHT: f32 = 0.37;
+/// ~15 Hz: fast enough to track limiter bounce and decel swings (so they
+/// don't read as "pulsation" and roar), slow enough to keep firing pulses.
+const A_FLOW_DC: f32 = 0.002;
+const A_NOISE_ENV: f32 = 0.05;
 const A_NOISE_LF: f32 = 0.032;
 const A_NOISE_HF: f32 = 0.18;
-const A_OUT: f32 = 0.69;
+const A_OUT: f32 = 0.625;
 
 /// Convolution block size at the sim rate (~5 ms latency).
 pub const CONV_BLOCK: usize = 256;
@@ -136,11 +163,13 @@ impl ExhaustChain {
             dc_x: 0.0,
             dc_y: 0.0,
             bright_lp: 0.0,
-            flow_env: 0.0,
+            flow_dc: 0.0,
+            noise_env: 0.0,
             rng: 0x2545_F491,
             noise_lf: 0.0,
             noise_hf_lp: 0.0,
             out_lp: 0.0,
+            out_lp2: 0.0,
             conv: ir.and_then(|ir| Convolver::new(ir, CONV_BLOCK)),
         }
     }
@@ -171,26 +200,33 @@ impl ExhaustChain {
         self.bright_lp += (deriv - self.bright_lp) * A_BRIGHT;
         let bright = self.bright_lp * self.params.brightness;
 
-        self.flow_env += (flow_kg_s.abs() - self.flow_env) * A_ENV;
+        self.flow_dc += (flow_kg_s - self.flow_dc) * A_FLOW_DC;
+        let pulsation = (flow_kg_s - self.flow_dc).abs();
+        self.noise_env = (self.noise_env + (pulsation - self.noise_env) * A_NOISE_ENV).min(0.5);
         let w = self.white();
         self.noise_lf += (w - self.noise_lf) * A_NOISE_LF;
         self.noise_hf_lp += (w - self.noise_hf_lp) * A_NOISE_HF;
         let hf = w - self.noise_hf_lp;
         let noise = (self.noise_lf * self.params.lf_noise * LF_NOISE_SCALE
             + hf * self.params.hf_noise * HF_NOISE_SCALE)
-            * self.flow_env;
+            * self.noise_env;
 
         let soft = (self.dc_y + bright + noise).tanh();
-        self.out_lp += (soft - self.out_lp) * A_OUT;
 
-        let mut y = self.out_lp;
+        let mut y = soft;
         if let Some(conv) = &mut self.conv {
             let wet = conv.process(y);
             let mix = self.params.convolution.clamp(0.0, 1.0);
             y = y * (1.0 - mix) + wet * mix;
         }
         // Soft limiter: IR early reflections can stack hot on pops.
-        (y * MASTER * self.params.volume).tanh()
+        y = (y * MASTER * self.params.volume).tanh();
+        // Band-limit AFTER the last nonlinearity — limiter-generated harmonics
+        // above here would otherwise alias through the resampler and read as
+        // sweeping whistles on hard transients.
+        self.out_lp += (y - self.out_lp) * A_OUT;
+        self.out_lp2 += (self.out_lp - self.out_lp2) * A_OUT;
+        self.out_lp2
     }
 }
 

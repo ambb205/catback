@@ -71,6 +71,9 @@ fn main() {
             (t - 7.0) * 0.8
         } else if t < 9.5 {
             0.8
+        } else if (10.6..11.0).contains(&t) {
+            // Quick stab mid-decel: the transient that exposes whistles.
+            1.0
         } else {
             0.0
         };
