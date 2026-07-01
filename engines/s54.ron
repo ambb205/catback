@@ -110,7 +110,7 @@ EngineConfig(
     ),
     audio: (
         impulse_response: Some("assets/IMreverbs/Parking Garage.wav"),
-        convolution: 0.6,
+        convolution: 0.45,
         volume: 1.7,
         lf_noise: 0.1,
         hf_noise: 0.1,

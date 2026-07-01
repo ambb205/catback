@@ -75,7 +75,7 @@ EngineConfig(
     ),
     audio: (
         impulse_response: Some("assets/IMreverbs/Nice Drum Room.wav"),
-        convolution: 0.6,
+        convolution: 0.45,
         volume: 1.0,
         lf_noise: 0.12,
         hf_noise: 0.14,

@@ -231,9 +231,16 @@ impl ExhaustChain {
 }
 
 /// Load an impulse response WAV: mono-ized, resampled to `target_rate`,
-/// truncated to a sane length with a fade to keep convolution cost bounded.
+/// truncated, and tail-tamed. Real rooms (especially concrete ones) have
+/// high-Q modes that ring for seconds; convolving the engine with that ring
+/// produces stationary whistle tones that hang on after lift-off (measured:
+/// a ~620 Hz garage mode at −11 dB). An imposed exponential decay keeps the
+/// early reflections — the "space" character — but caps how long any mode
+/// can ring.
 pub fn load_ir_wav(path: &std::path::Path, target_rate: u32) -> Result<Vec<f32>, String> {
-    const MAX_SECONDS: usize = 3;
+    const MAX_SECONDS: usize = 2;
+    /// Imposed decay, dB per second (keeps early reflections, kills ring).
+    const TAIL_DECAY_DB_PER_S: f32 = 90.0;
     let mut reader = hound::WavReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let spec = reader.spec();
     let channels = spec.channels.max(1) as usize;
@@ -265,13 +272,10 @@ pub fn load_ir_wav(path: &std::path::Path, target_rate: u32) -> Result<Vec<f32>,
     }
 
     let max_len = MAX_SECONDS * target_rate as usize;
-    if mono.len() > max_len {
-        mono.truncate(max_len);
-        let fade = 2048.min(mono.len());
-        let n = mono.len();
-        for i in 0..fade {
-            mono[n - fade + i] *= 1.0 - i as f32 / fade as f32;
-        }
+    mono.truncate(max_len);
+    for (i, s) in mono.iter_mut().enumerate() {
+        let t = i as f32 / target_rate as f32;
+        *s *= 10f32.powf(-TAIL_DECAY_DB_PER_S * t / 20.0);
     }
     if mono.is_empty() {
         return Err(format!("{}: empty impulse response", path.display()));
