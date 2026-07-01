@@ -288,6 +288,16 @@ impl Pipe {
     pub fn total_mass(&self) -> f64 {
         self.cells.iter().map(|c| c.mass).sum()
     }
+
+    /// Per-cell (temperature K, pressure Pa) for the heat view.
+    pub fn sample_cells(&self, out: &mut Vec<(f32, f32)>) {
+        out.clear();
+        out.extend(
+            self.cells
+                .iter()
+                .map(|c| (c.temperature() as f32, c.pressure() as f32)),
+        );
+    }
 }
 
 fn transfer(from: &mut Volume, to: &mut Volume, dm: f64) {

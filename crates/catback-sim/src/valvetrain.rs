@@ -33,6 +33,11 @@ impl Valve {
         })
     }
 
+    /// (open angle, duration) in cycle radians, for the view's lift animation.
+    pub fn window(&self) -> (f64, f64) {
+        (self.open, self.duration)
+    }
+
     /// Effective flow area (m²) at cycle angle `phi` (rad in `[0, CYCLE)`).
     pub fn area(&self, phi: f64) -> f64 {
         let pos = wrap(phi - self.open, CYCLE);

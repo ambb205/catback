@@ -10,14 +10,14 @@ EngineConfig(
         rod_mm: 154.9,
         compression_ratio: 10.9,
         cylinders: [
-            (fire_deg: 0.0),   // cyl 1
-            (fire_deg: 270.0), // cyl 2
-            (fire_deg: 630.0), // cyl 3
-            (fire_deg: 540.0), // cyl 4
-            (fire_deg: 450.0), // cyl 5
-            (fire_deg: 360.0), // cyl 6
-            (fire_deg: 180.0), // cyl 7
-            (fire_deg: 90.0),  // cyl 8
+            (fire_deg: 0.0, bank_deg: -45.0),   // cyl 1
+            (fire_deg: 270.0, bank_deg: 45.0),  // cyl 2
+            (fire_deg: 630.0, bank_deg: -45.0), // cyl 3
+            (fire_deg: 540.0, bank_deg: 45.0),  // cyl 4
+            (fire_deg: 450.0, bank_deg: -45.0), // cyl 5
+            (fire_deg: 360.0, bank_deg: 45.0),  // cyl 6
+            (fire_deg: 180.0, bank_deg: -45.0), // cyl 7
+            (fire_deg: 90.0, bank_deg: 45.0),   // cyl 8
         ],
     )),
     crank: (

@@ -4,7 +4,7 @@
 //! nothing on the audio callback path ever locks.
 
 use catback_audio::{AudioParams, ExhaustChain, Resampler};
-use catback_sim::{Engine, EngineConfig, Gauges, DT, SIM_RATE};
+use catback_sim::{Engine, EngineConfig, Gauges, ViewState, DT, SIM_RATE};
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,7 @@ pub enum Command {
 #[derive(Clone, Default)]
 pub struct UiSnapshot {
     pub gauges: Gauges,
+    pub view: ViewState,
     pub engine_name: String,
     /// Compute time / simulated time; must stay below 1.0 for real-time audio.
     pub rt_factor: f32,
@@ -110,6 +111,7 @@ pub fn spawn(
                 if chunks % 4 == 0 {
                     if let Ok(mut snap) = shared.lock() {
                         snap.gauges = engine.gauges();
+                        snap.view = engine.view();
                         snap.engine_name = engine.name.clone();
                         snap.rt_factor = rt_ema;
                         snap.status = status.clone();

@@ -37,6 +37,28 @@ pub struct Gauges {
     pub rev_limit_rpm: f64,
 }
 
+/// Per-frame snapshot for the engine view (see `Engine::view`).
+#[derive(Clone, Debug, Default)]
+pub struct ViewState {
+    pub theta: f64,
+    pub omega: f64,
+    pub mech: crate::mechanism::DrawInfo,
+    /// (open, duration) in cycle radians.
+    pub intake_window: (f64, f64),
+    pub exhaust_window: (f64, f64),
+    /// Per chamber: (temperature K, pressure Pa).
+    pub chambers: Vec<(f32, f32)>,
+    pub banks: Vec<BankView>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BankView {
+    pub collector_t: f32,
+    /// Per pipe cell: (temperature K, pressure Pa).
+    pub pipe_cells: Vec<(f32, f32)>,
+    pub muffler_t: Option<f32>,
+}
+
 struct ExhaustBank {
     /// One header tube per cylinder in this bank: (chamber index, pipe).
     primaries: Vec<(usize, gas::Pipe)>,
@@ -347,6 +369,35 @@ impl Engine {
         self.torque_ema += ((t_gas - t_friction) - self.torque_ema) * ema;
 
         tail_flow
+    }
+
+    /// Everything the engine view needs for one frame, renderer-agnostic.
+    pub fn view(&self) -> ViewState {
+        ViewState {
+            theta: self.theta,
+            omega: self.omega,
+            mech: self.mech.draw_info(),
+            intake_window: self.intake_valve.window(),
+            exhaust_window: self.exhaust_valve.window(),
+            chambers: self
+                .chambers
+                .iter()
+                .map(|c| (c.temperature() as f32, c.pressure() as f32))
+                .collect(),
+            banks: self
+                .banks
+                .iter()
+                .map(|b| {
+                    let mut pipe_cells = Vec::new();
+                    b.pipe.sample_cells(&mut pipe_cells);
+                    BankView {
+                        collector_t: b.collector.temperature() as f32,
+                        pipe_cells,
+                        muffler_t: b.muffler.as_ref().map(|(v, _)| v.temperature() as f32),
+                    }
+                })
+                .collect(),
+        }
     }
 
     pub fn gauges(&self) -> Gauges {

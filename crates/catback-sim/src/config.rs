@@ -67,6 +67,10 @@ pub struct CrankSliderConfig {
 pub struct CylinderConfig {
     /// Crank angle (deg, within the 720° cycle) at which this cylinder is at firing TDC.
     pub fire_deg: f64,
+    /// Bank tilt from vertical (deg), for the cross-section view. Purely
+    /// visual — the phase relationships live entirely in `fire_deg`.
+    #[serde(default)]
+    pub bank_deg: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

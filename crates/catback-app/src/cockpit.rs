@@ -43,6 +43,7 @@ pub fn draw(
     controls: &mut Controls,
     status: &str,
     torque_scale: f64,
+    anim_theta: f64,
 ) {
     let rev_limit = if snap.gauges.rev_limit_rpm > 0.0 {
         snap.gauges.rev_limit_rpm
@@ -54,21 +55,258 @@ pub fn draw(
         .frame(egui::Frame::NONE.fill(BG).inner_margin(egui::Margin::same(14)))
         .show(root, |ui| {
             header(ui, snap, status);
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
-                gauge(ui, 260.0, "ENGINE SPEED", "RPM", snap.gauges.rpm, 0.0, rpm_max, Some(rev_limit));
-                gauge(ui, 190.0, "MANIFOLD PRESSURE", "KPA", snap.gauges.map_kpa, 0.0, 110.0, None);
-                gauge(ui, 190.0, "TORQUE", "NM", snap.gauges.torque_nm, -0.25 * torque_scale, torque_scale, None);
+                engine_view(ui, vec2(440.0, 440.0), snap, anim_theta);
                 ui.add_space(8.0);
-                side_panel(ui, snap, controls);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        gauge(ui, 240.0, "ENGINE SPEED", "RPM", snap.gauges.rpm, 0.0, rpm_max, Some(rev_limit));
+                        gauge(ui, 180.0, "MANIFOLD PRESSURE", "KPA", snap.gauges.map_kpa, 0.0, 110.0, None);
+                        gauge(ui, 180.0, "TORQUE", "NM", snap.gauges.torque_nm, -0.25 * torque_scale, torque_scale, None);
+                    });
+                    ui.add_space(10.0);
+                    side_panel(ui, snap, controls);
+                });
             });
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let scope_w = (ui.available_width() - 300.0).max(300.0);
                 scope(ui, &snap.scope, scope_w);
                 audio_panel(ui, controls);
             });
         });
+}
+
+/// Animated cross-section: crank, rods, pistons, valves, combustion glow —
+/// plus the exhaust runs as live heat strips (per-cell temperature/pressure).
+fn engine_view(ui: &mut Ui, size: Vec2, snap: &UiSnapshot, theta: f64) {
+    use catback_sim::mechanism::CYCLE;
+
+    let (resp, p) = ui.allocate_painter(size, Sense::hover());
+    let rect = resp.rect;
+    p.rect_filled(rect, CornerRadius::same(8), PANEL);
+    p.text(
+        pos2(rect.left() + 12.0, rect.top() + 14.0),
+        Align2::LEFT_CENTER,
+        "ENGINE",
+        FontId::monospace(12.0),
+        DIM,
+    );
+
+    let v = &snap.view;
+    let m = &v.mech;
+    if m.cylinders.is_empty() {
+        return;
+    }
+
+    let steel = Color32::from_rgb(150, 154, 164);
+    let steel_edge = Color32::from_rgb(205, 209, 218);
+    let iron = Color32::from_rgb(110, 114, 126);
+    let block = Color32::from_rgb(62, 62, 72);
+
+    let engine_h = size.y * 0.6;
+    let c = pos2(rect.center().x, rect.top() + engine_h * 0.88);
+    let reach = (m.rod + m.crank_r + m.bore * 1.3) as f32;
+    let scale = (engine_h * 0.78) / reach;
+    let r_px = m.crank_r as f32 * scale;
+    let bore_px = m.bore as f32 * scale;
+
+    p.circle_stroke(c, r_px * 1.18, Stroke::new(2.0, block));
+
+    let dir_at = |ang: f32| vec2(ang.sin(), -ang.cos());
+    let d_max = (m.rod + m.crank_r) as f32 * scale;
+    let d_min = (m.rod - m.crank_r) as f32 * scale;
+    let head_d = d_max + bore_px * 0.55;
+
+    // Walls, head and valves once per distinct bank angle (inline cylinders
+    // share a bore in cross-section); valves animate with that bank's first
+    // cylinder. Pistons/rods/glow are drawn per cylinder, ghosted.
+    let mut drawn_banks: Vec<f32> = Vec::new();
+    for &(bank, fire) in &m.cylinders {
+        let ba = bank as f32;
+        if drawn_banks.iter().any(|b| (b - ba).abs() < 1e-3) {
+            continue;
+        }
+        drawn_banks.push(ba);
+        let axis = dir_at(ba);
+        let perp = vec2(axis.y, -axis.x);
+        for side in [-1.0f32, 1.0] {
+            let off = perp * (bore_px * 0.52 * side);
+            p.line_segment(
+                [c + axis * (d_min * 0.88) + off, c + axis * head_d + off],
+                Stroke::new(2.5, block),
+            );
+        }
+        p.line_segment(
+            [
+                c + axis * head_d - perp * (bore_px * 0.52),
+                c + axis * head_d + perp * (bore_px * 0.52),
+            ],
+            Stroke::new(3.5, block),
+        );
+        // Valves: intake toward the engine centerline side, exhaust outboard.
+        let phi = (theta - fire).rem_euclid(CYCLE);
+        let lift = |win: (f64, f64)| -> f32 {
+            let pos = (phi - win.0).rem_euclid(CYCLE);
+            if pos < win.1 {
+                (0.5 * (1.0 - (std::f64::consts::TAU * pos / win.1).cos())) as f32
+            } else {
+                0.0
+            }
+        };
+        // Intake lives on the valley (centerline) side, exhaust outboard.
+        let inboard = if axis.x * perp.x > 0.0 { -1.0f32 } else { 1.0 };
+        for (side, l, col) in [
+            (inboard, lift(v.intake_window), CYAN),
+            (-inboard, lift(v.exhaust_window), ACCENT),
+        ] {
+            let seat = c + axis * head_d + perp * (bore_px * 0.24 * side);
+            let head = seat - axis * (l * bore_px * 0.2 + 2.0);
+            p.line_segment([head, head + axis * (bore_px * 0.2)], Stroke::new(2.0, col));
+            p.line_segment(
+                [head - perp * (bore_px * 0.09), head + perp * (bore_px * 0.09)],
+                Stroke::new(3.0, col),
+            );
+        }
+    }
+
+    for (i, &(bank, fire)) in m.cylinders.iter().enumerate() {
+        let ba = bank as f32;
+        let axis = dir_at(ba);
+        let perp = vec2(axis.y, -axis.x);
+        let alpha = theta - fire;
+        let (sin_a, cos_a) = alpha.sin_cos();
+        let d = ((m.crank_r * cos_a
+            + (m.rod * m.rod - (m.crank_r * sin_a) * (m.crank_r * sin_a)).sqrt())
+            as f32)
+            * scale;
+        let pin = c + dir_at(ba + alpha as f32) * r_px;
+
+        // Combustion glow between piston crown and head.
+        let (t_k, _) = v.chambers.get(i).copied().unwrap_or((300.0, 0.0));
+        if t_k > 700.0 {
+            let g = heat_color(t_k);
+            let a = (((t_k - 700.0) / 1800.0).clamp(0.0, 1.0) * 150.0) as u8;
+            let crown = d + bore_px * 0.34;
+            if crown < head_d {
+                let pts = vec![
+                    c + axis * crown - perp * (bore_px * 0.5),
+                    c + axis * crown + perp * (bore_px * 0.5),
+                    c + axis * head_d + perp * (bore_px * 0.5),
+                    c + axis * head_d - perp * (bore_px * 0.5),
+                ];
+                p.add(Shape::convex_polygon(
+                    pts,
+                    Color32::from_rgba_unmultiplied(g.r(), g.g(), g.b(), a),
+                    Stroke::NONE,
+                ));
+            }
+        }
+
+        // Crank web, rod, piston.
+        p.line_segment([c, pin], Stroke::new(bore_px * 0.11, iron));
+        let wrist = c + axis * (d + bore_px * 0.15);
+        p.line_segment([pin, wrist], Stroke::new(bore_px * 0.08, steel));
+        let pw = bore_px * 0.47;
+        let ph = bore_px * 0.34;
+        let base = c + axis * d;
+        let pts = vec![
+            base - perp * pw,
+            base + perp * pw,
+            base + axis * ph + perp * pw,
+            base + axis * ph - perp * pw,
+        ];
+        p.add(Shape::convex_polygon(
+            pts,
+            Color32::from_rgba_unmultiplied(steel.r(), steel.g(), steel.b(), 215),
+            Stroke::new(1.0, steel_edge),
+        ));
+        p.circle_filled(pin, bore_px * 0.06, steel_edge);
+    }
+    p.circle_filled(c, r_px * 0.2, iron);
+
+    // Exhaust heat strips: collector → pipe cells → muffler, live T/P per cell.
+    let mut y = rect.top() + engine_h + 26.0;
+    for (bi, bank) in v.banks.iter().enumerate() {
+        let x0 = rect.left() + 16.0;
+        let x1 = rect.right() - 16.0;
+        p.text(
+            pos2(x0, y - 9.0),
+            Align2::LEFT_CENTER,
+            format!("EXHAUST {}", bi + 1),
+            FontId::monospace(9.0),
+            DIM,
+        );
+        let h = 12.0;
+        let mut x = x0;
+        let coll_w = 16.0;
+        p.rect_filled(
+            egui::Rect::from_min_size(pos2(x, y), vec2(coll_w, h)),
+            CornerRadius::same(2),
+            heat_color(bank.collector_t),
+        );
+        x += coll_w + 2.0;
+        let muff_w = if bank.muffler_t.is_some() { 26.0 } else { 0.0 };
+        let cells_w = x1 - x - muff_w - 4.0;
+        let n = bank.pipe_cells.len().max(1);
+        let cw = cells_w / n as f32;
+        for (ci, &(t, pres)) in bank.pipe_cells.iter().enumerate() {
+            let col = pressure_tint(heat_color(t), pres);
+            p.rect_filled(
+                egui::Rect::from_min_size(pos2(x + ci as f32 * cw, y), vec2(cw + 0.5, h)),
+                CornerRadius::ZERO,
+                col,
+            );
+        }
+        x += cells_w + 4.0;
+        if let Some(mt) = bank.muffler_t {
+            p.rect_filled(
+                egui::Rect::from_min_size(pos2(x, y - 3.0), vec2(muff_w, h + 6.0)),
+                CornerRadius::same(3),
+                heat_color(mt),
+            );
+        }
+        y += 34.0;
+    }
+}
+
+/// Black-body-ish palette: ambient → dull red → orange → near-white.
+fn heat_color(t_k: f32) -> Color32 {
+    let stops: [(f32, [f32; 3]); 5] = [
+        (300.0, [30.0, 30.0, 36.0]),
+        (600.0, [85.0, 25.0, 18.0]),
+        (900.0, [195.0, 65.0, 20.0]),
+        (1200.0, [255.0, 150.0, 45.0]),
+        (1600.0, [255.0, 230.0, 180.0]),
+    ];
+    let t = t_k.clamp(stops[0].0, stops[4].0);
+    for w in stops.windows(2) {
+        let ((t0, c0), (t1, c1)) = (w[0], w[1]);
+        if t <= t1 {
+            let f = (t - t0) / (t1 - t0);
+            return Color32::from_rgb(
+                (c0[0] + (c1[0] - c0[0]) * f) as u8,
+                (c0[1] + (c1[1] - c0[1]) * f) as u8,
+                (c0[2] + (c1[2] - c0[2]) * f) as u8,
+            );
+        }
+    }
+    Color32::WHITE
+}
+
+/// Brighten with overpressure, darken with rarefaction — makes the pulses
+/// visibly travel down the strip.
+fn pressure_tint(c: Color32, p_pa: f32) -> Color32 {
+    let f = ((p_pa / 101_325.0 - 1.0) * 2.0).clamp(-0.4, 0.9);
+    let mix = |ch: u8, toward: f32| -> u8 {
+        (ch as f32 + (toward - ch as f32) * f.abs()) as u8
+    };
+    if f >= 0.0 {
+        Color32::from_rgb(mix(c.r(), 255.0), mix(c.g(), 255.0), mix(c.b(), 255.0))
+    } else {
+        Color32::from_rgb(mix(c.r(), 0.0), mix(c.g(), 0.0), mix(c.b(), 0.0))
+    }
 }
 
 /// Ange-style audio post cluster: five drag-to-adjust knobs.

@@ -6,7 +6,7 @@ pub mod mechanism;
 pub mod valvetrain;
 
 pub use config::EngineConfig;
-pub use engine::{Engine, Gauges, Inputs};
+pub use engine::{BankView, Engine, Gauges, Inputs, ViewState};
 
 /// Fixed simulation rate. The audio path resamples from this to the device rate.
 pub const SIM_RATE: u32 = 48_000;

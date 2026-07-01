@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 660.0])
+            .with_inner_size([1280.0, 780.0])
             .with_title("CATBACK // ENGINE SIMULATOR"),
         ..Default::default()
     };
@@ -39,6 +39,9 @@ struct App {
     controls: Controls,
     /// Sticky torque-gauge full-scale; grows to fit whatever engine is loaded.
     torque_scale: f64,
+    /// UI-side crank angle: advanced by ω each frame, nudged toward the sim's
+    /// snapshot so the animation is smooth between ~47 Hz snapshots.
+    anim_theta: f64,
 }
 
 fn engines_dir() -> PathBuf {
@@ -123,6 +126,7 @@ impl App {
             status: format!("loaded {name} · {chain_note}"),
             controls,
             torque_scale: 80.0,
+            anim_theta: 0.0,
         })
     }
 
@@ -190,7 +194,22 @@ impl eframe::App for App {
         if snap.gauges.torque_nm > 0.85 * self.torque_scale {
             self.torque_scale = (snap.gauges.torque_nm * 1.4 / 50.0).ceil() * 50.0;
         }
-        cockpit::draw(ui, &snap, &mut self.controls, &self.status, self.torque_scale);
+
+        let cycle = catback_sim::mechanism::CYCLE;
+        let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64;
+        self.anim_theta = catback_sim::wrap(self.anim_theta + snap.view.omega * dt, cycle);
+        let diff = (snap.view.theta - self.anim_theta).rem_euclid(cycle);
+        let signed = if diff > cycle / 2.0 { diff - cycle } else { diff };
+        self.anim_theta = catback_sim::wrap(self.anim_theta + signed * 0.15, cycle);
+
+        cockpit::draw(
+            ui,
+            &snap,
+            &mut self.controls,
+            &self.status,
+            self.torque_scale,
+            self.anim_theta,
+        );
 
         // The cockpit animates continuously.
         ctx.request_repaint();

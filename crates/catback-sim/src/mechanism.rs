@@ -18,6 +18,19 @@ pub trait Mechanism: Send {
     fn dv_dtheta(&self, chamber: usize, theta: f64) -> f64;
     /// Crank angle in `[0, CYCLE)` at which this chamber is at firing TDC.
     fn fire_angle(&self, chamber: usize) -> f64;
+    /// Geometry for the cross-section view.
+    fn draw_info(&self) -> DrawInfo;
+}
+
+/// Renderer-agnostic mechanism geometry (meters/radians). A future 3D view
+/// consumes this same data; only the painter changes.
+#[derive(Clone, Debug, Default)]
+pub struct DrawInfo {
+    pub crank_r: f64,
+    pub rod: f64,
+    pub bore: f64,
+    /// Per chamber: (bank tilt from vertical, firing-TDC crank angle), rad.
+    pub cylinders: Vec<(f64, f64)>,
 }
 
 pub fn build(cfg: &MechanismConfig) -> Result<Box<dyn Mechanism>, String> {
@@ -30,10 +43,12 @@ pub fn build(cfg: &MechanismConfig) -> Result<Box<dyn Mechanism>, String> {
 pub struct CrankSlider {
     crank_r: f64,
     rod: f64,
+    bore: f64,
     piston_area: f64,
     clearance: f64,
     swept: f64,
     fire: Vec<f64>,
+    bank: Vec<f64>,
 }
 
 impl CrankSlider {
@@ -55,6 +70,7 @@ impl CrankSlider {
         Ok(Self {
             crank_r,
             rod,
+            bore,
             piston_area,
             clearance: swept / (cfg.compression_ratio - 1.0),
             swept,
@@ -63,6 +79,7 @@ impl CrankSlider {
                 .iter()
                 .map(|c| wrap(c.fire_deg.to_radians(), CYCLE))
                 .collect(),
+            bank: cfg.cylinders.iter().map(|c| c.bank_deg.to_radians()).collect(),
         })
     }
 
@@ -101,6 +118,15 @@ impl Mechanism for CrankSlider {
     fn fire_angle(&self, chamber: usize) -> f64 {
         self.fire[chamber]
     }
+
+    fn draw_info(&self) -> DrawInfo {
+        DrawInfo {
+            crank_r: self.crank_r,
+            rod: self.rod,
+            bore: self.bore,
+            cylinders: self.bank.iter().zip(&self.fire).map(|(&b, &f)| (b, f)).collect(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -114,7 +140,10 @@ mod tests {
             stroke_mm: 72.0,
             rod_mm: 130.0,
             compression_ratio: 10.0,
-            cylinders: vec![CylinderConfig { fire_deg: 0.0 }],
+            cylinders: vec![CylinderConfig {
+                fire_deg: 0.0,
+                bank_deg: 0.0,
+            }],
         })
         .unwrap()
     }
