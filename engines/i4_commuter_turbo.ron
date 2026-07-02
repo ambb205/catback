@@ -75,10 +75,13 @@ EngineConfig(
                 )),
                 turbo: Some((
                     shaft: (inertia_kgm2: 0.000025, friction_nms: 0.000001, rpm_max: 200000.0),
-                    compressor: (pr_max: 1.9, flow_max_kgs: 0.12, efficiency: 0.70),
+                    // flow_max needs headroom over engine consumption or the
+                    // map droop eats the head; pr_max gives spin margin so
+                    // the wastegate (not the overspeed clamp) caps the shaft.
+                    compressor: (pr_max: 2.2, flow_max_kgs: 0.25, efficiency: 0.70),
                     turbine: (area_mm2: 550.0, efficiency: 0.62),
                     wastegate: (boost_target_kpa: 55.0, area_mm2: 400.0),
-                    bov: Recirc((threshold_kpa: 15.0, area_mm2: 250.0)),
+                    bov: Recirc((threshold_kpa: 15.0, area_mm2: 450.0)),
                     charge_volume_l: 5.0,
                     intercooler_effectiveness: 0.70,
                 )),

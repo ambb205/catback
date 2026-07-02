@@ -75,10 +75,17 @@ EngineConfig(
                 )),
                 turbo: Some((
                     shaft: (inertia_kgm2: 0.00015, friction_nms: 0.000002, rpm_max: 140000.0),
-                    compressor: (pr_max: 2.6, flow_max_kgs: 0.30, efficiency: 0.72),
-                    turbine: (area_mm2: 1200.0, efficiency: 0.65),
+                    // flow_max needs real headroom over the engine's own
+                    // consumption (~0.3 kg/s at redline boost): the map
+                    // droops by flow/conductance, and a flow_max at
+                    // consumption eats the whole head (spool.rs tuning).
+                    compressor: (pr_max: 3.0, flow_max_kgs: 0.55, efficiency: 0.72),
+                    // Smaller turbine = more backpressure = more shaft power
+                    // (spools harder); sized so the shaft equilibrium clears
+                    // the boost target at the spool.rs hold rpm.
+                    turbine: (area_mm2: 950.0, efficiency: 0.65),
                     wastegate: (boost_target_kpa: 90.0, area_mm2: 800.0),
-                    bov: Vented((threshold_kpa: 20.0, area_mm2: 400.0)),
+                    bov: Vented((threshold_kpa: 20.0, area_mm2: 700.0)),
                     charge_volume_l: 9.0,
                     intercooler_effectiveness: 0.75,
                 )),
