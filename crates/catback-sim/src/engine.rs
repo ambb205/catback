@@ -184,11 +184,15 @@ pub struct Engine {
     /// Idle air control valve opening, 0..1 (proportional on rpm sag, slewed).
     iac: f64,
     combustion: Combustion,
-    /// Config air:fuel mass ratio (live input — future mixture logic moves it).
-    afr: f64,
+    /// Air:fuel mass ratio the injection targets (live input — boost
+    /// enrichment or lean cruise logic moves it later).
+    pub afr: f64,
     /// Stoichiometric O2:fuel ratio and per-kg-fuel heat, for afterburn.
     ofr: f64,
     q_fuel: f64,
+    /// Injector flow EMA (kg/s) and trip total (kg).
+    fuel_flow: f64,
+    fuel_total: f64,
 
     inertia: f64,
     fric_const: f64,
@@ -362,6 +366,8 @@ impl Engine {
             afr,
             ofr,
             q_fuel,
+            fuel_flow: 0.0,
+            fuel_total: 0.0,
             inertia: cfg.crank.inertia_kgm2,
             fric_const: cfg.crank.friction_constant_nm,
             fric_visc: cfg.crank.friction_viscous_nms,
@@ -401,6 +407,21 @@ impl Engine {
         self.inertia
     }
 
+    /// Injector flow, g/s (EMA ~0.25 s).
+    pub fn fuel_flow_gs(&self) -> f64 {
+        self.fuel_flow * 1000.0
+    }
+
+    /// Fuel used since engine build, g.
+    pub fn fuel_total_g(&self) -> f64 {
+        self.fuel_total * 1000.0
+    }
+
+    /// (fuel kg, air kg = mass − fuel) in the plenum, for tests/telemetry.
+    pub fn plenum_mix(&self) -> (f64, f64) {
+        (self.plenum.fuel, self.plenum.mass - self.plenum.fuel)
+    }
+
     /// Move the crank to its post-integration state and apply piston work on
     /// the gas (chamber volumes follow the new angle). The Powertrain solver
     /// calls this exactly once after each `step_gas`.
@@ -437,11 +458,6 @@ impl Engine {
         // motivated DFCO is bounded now by the afterburn rate/temperature
         // caps and the misfire model.
         self.ambient = Volume::new_ambient(1000.0);
-        // Premix fiat (until port injection lands): all ambient air carries a
-        // stoichiometric fuel fraction.
-        let fuel_frac = 1.0 / (1.0 + self.afr);
-        self.ambient.fuel = self.ambient.mass * fuel_frac;
-        self.ambient.o2 = self.ambient.mass * (1.0 - fuel_frac) * gas::O2_MASS_FRAC_AIR;
 
         let theta_prev = self.theta;
 
@@ -469,7 +485,22 @@ impl Engine {
             Some(c) => c,
             None => &mut self.ambient,
         };
-        gas::exchange(intake_src, &mut self.plenum, thr_area, THROTTLE_CD, dt);
+        let mdot_throttle = gas::exchange(intake_src, &mut self.plenum, thr_area, THROTTLE_CD, dt);
+        // Port injection (ADR-0013): fuel rides the air entering the plenum,
+        // targeting the live `afr`. Unconditional (no DFCO): the idle bleed +
+        // IAC air always carries fuel, so the engine never becomes a pure
+        // periodic pump (ADR-0010). Fuel enters at plenum temperature — no
+        // vaporization cooling modeled.
+        if mdot_throttle > 0.0 {
+            let dm_fuel = mdot_throttle * dt / self.afr;
+            let h = gas::CP * self.plenum.temperature();
+            self.plenum
+                .deposit(dm_fuel, h, gas::MixFrac { fuel: 1.0, o2: 0.0 });
+            self.fuel_total += dm_fuel;
+            self.fuel_flow += (dm_fuel / dt - self.fuel_flow) * (dt / 0.25).min(1.0);
+        } else {
+            self.fuel_flow += (0.0 - self.fuel_flow) * (dt / 0.25).min(1.0);
+        }
         // Intake: plenum → runner (inertial inlet) … runner outlet → valve → chamber.
         for i in 0..self.chambers.len() {
             let phi = wrap(self.theta - self.mech.fire_angle(i), CYCLE);
