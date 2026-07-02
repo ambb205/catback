@@ -109,7 +109,7 @@ A driver aid that operates the driver's own controls — pedals, shifter — the
 _Avoid_: driving mode, arcade mode
 
 **Cockpit**:
-The instrumentation UI — gauges, oscilloscopes, animated engine cross-section, and controls.
+The instrumentation UI — gauges, instrument plots, the 3D hero engine view (mechanism + exhaust + turbo; `[V]` falls back to the 2D cross-section), and controls.
 _Avoid_: dashboard, HUD
 
 **Correct Character**:
