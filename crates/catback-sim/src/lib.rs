@@ -4,11 +4,13 @@ pub mod engine;
 pub mod gas;
 pub mod mechanism;
 pub mod powertrain;
+pub mod turbo;
 pub mod valvetrain;
 
 pub use config::{CarConfig, EngineConfig};
 pub use engine::{BankView, Engine, Gauges, Inputs, MicTap, ViewState};
 pub use powertrain::{Car, DriveInputs, DriveView, GearRequest, Powertrain, Rig};
+pub use turbo::Turbo;
 
 /// Fixed simulation rate. The audio path resamples from this to the device rate.
 pub const SIM_RATE: u32 = 48_000;
