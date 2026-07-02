@@ -408,12 +408,14 @@ pub(crate) fn build_layout(m: &DrawInfo, banks: &[BankView]) -> SceneLayout {
             let orient = Mat4::from_quat(Quat::from_rotation_arc(Vec3::Y, shaft));
             let mut housing = MeshData::new();
             // Volute scroll in the local XZ plane (around the +Y shaft),
-            // radius and tube girth both tapering along the wrap.
+            // radius and tube girth both tapering along the wrap. The wrap
+            // starts at the mouth on the bank's outboard side (mirrored).
+            let a0 = if out_sign >= 0.0 { 0.0 } else { std::f32::consts::PI };
             let n_v = 26;
             let spiral: Vec<Vec3> = (0..=n_v)
                 .map(|i| {
                     let t = i as f32 / n_v as f32;
-                    let a = t * 1.75 * std::f32::consts::TAU;
+                    let a = a0 + t * 1.75 * std::f32::consts::TAU;
                     let rr = bore * (0.40 - 0.20 * t);
                     Vec3::new(rr * a.cos(), 0.0, rr * a.sin())
                 })
@@ -430,12 +432,30 @@ pub(crate) fn build_layout(m: &DrawInfo, banks: &[BankView]) -> SceneLayout {
                 mesh::transform(&mut disc, Mat4::from_translation(Vec3::Y * (bore * y)));
                 mesh::merge(&mut housing, disc);
             }
-            // Neck joining the collector outlet to the volute face.
-            let mut neck = mesh::cone_mesh(bore * 0.17, bore * 0.22, bore * 0.16, 10, [1.0; 4]);
-            mesh::transform(&mut neck, Mat4::from_translation(-Vec3::Y * (bore * 0.16)));
-            mesh::merge(&mut housing, neck);
             mesh::transform(&mut housing, Mat4::from_translation(hc) * orient);
-            // Impeller: 9 pitched blades + nose cone, spun around the shaft.
+            // Feed pipe: collector outlet sweeps up-and-over into the scroll
+            // mouth TANGENTIALLY at the rim — gas spirals inward, not through
+            // the core. (Real turbine plumbing: tangential in, axial out.)
+            let mouth = hc + Vec3::X * (out_sign * bore * 0.40);
+            let approach = Vec3::Y * (bore * 0.38 * out_sign.signum());
+            let c_out = cpos + Vec3::Z * coll_half;
+            let feed_pts = catmull_rom(
+                &[
+                    c_out,
+                    c_out + Vec3::Z * (bore * 0.12),
+                    mouth - Vec3::Z * (bore * 0.10) + approach,
+                    mouth + approach * 0.08,
+                ],
+                12,
+            );
+            let feed_radii: Vec<f32> = (0..12)
+                .map(|i| bore * (0.16 - 0.05 * i as f32 / 11.0))
+                .collect();
+            let mut feed = mesh::tube_mesh_tapered(&feed_pts, &feed_radii, 8, [1.0; 4]);
+            mesh::merge(&mut feed, flange(bore * 0.20, Vec3::Z, c_out, [1.0; 4]));
+            mesh::merge(&mut housing, feed);
+            // Impeller: 9 pitched blades + nose cone facing the engine side,
+            // spun around the shaft.
             let mut imp = MeshData::new();
             for k in 0..9 {
                 let mut blade = mesh::box_mesh(
@@ -450,8 +470,8 @@ pub(crate) fn build_layout(m: &DrawInfo, banks: &[BankView]) -> SceneLayout {
                 );
                 mesh::merge(&mut imp, blade);
             }
-            let mut nose = mesh::cone_mesh(bore * 0.055, 0.0, bore * 0.055, 8, rgba(STEEL, 1.0));
-            mesh::transform(&mut nose, Mat4::from_translation(Vec3::Y * (bore * 0.10)));
+            let mut nose = mesh::cone_mesh(0.0, bore * 0.055, bore * 0.055, 8, rgba(STEEL, 1.0));
+            mesh::transform(&mut nose, Mat4::from_translation(-Vec3::Y * (bore * 0.10)));
             mesh::merge(&mut imp, nose);
             TurboLayout {
                 housing: add(housing),
@@ -465,9 +485,10 @@ pub(crate) fn build_layout(m: &DrawInfo, banks: &[BankView]) -> SceneLayout {
         // Real pipes are meters long; compress so the engine stays the hero.
         let n_cells = bv.pipe_cells.len().max(1);
         let pipe_len = (n_cells as f32 * bore * 0.45).clamp(head_d * 1.2, head_d * 2.4);
-        // Downpipe starts behind the turbo when one is fitted.
+        // Downpipe: axial turbine outlet — emerges from the volute's back
+        // face when a turbo is fitted, flared at the root.
         let start = match &turbo {
-            Some(t) => t.center + Vec3::Z * (bore * 0.34),
+            Some(t) => t.center + Vec3::Z * (bore * 0.18),
             None => cpos + Vec3::Z * coll_half,
         };
         let ctrl = [
@@ -478,7 +499,7 @@ pub(crate) fn build_layout(m: &DrawInfo, banks: &[BankView]) -> SceneLayout {
             start + Vec3::Z * pipe_len,
         ];
         let path = catmull_rom(&ctrl, n_cells + 1);
-        let radii: Vec<f32> = (0..=n_cells)
+        let mut radii: Vec<f32> = (0..=n_cells)
             .map(|k| {
                 let t = k as f32 / n_cells as f32;
                 let bulge = if (0.40..0.58).contains(&t) {
@@ -489,6 +510,9 @@ pub(crate) fn build_layout(m: &DrawInfo, banks: &[BankView]) -> SceneLayout {
                 bore * 0.17 * (1.0 + bulge)
             })
             .collect();
+        if turbo.is_some() {
+            radii[0] = bore * 0.22; // turbine-outlet flare at the volute face
+        }
         let pipe = add(mesh::tube_mesh_tapered(&path, &radii, 8, [1.0; 4]));
         let pipe_end = *path.last().unwrap();
         // Muffler: capped oval body + flared, slightly dropped tip.
