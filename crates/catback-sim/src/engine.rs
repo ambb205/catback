@@ -114,6 +114,16 @@ const MIC_P_SCALE: f64 = 1e-5;
 /// Chamber compression swings tens of bar; scale so peaks land near ±1.
 const MIC_CHAMBER_SCALE: f64 = 2e-7;
 
+/// 512-bin cycle-angle traces (running averages, engine-sim's dyno-cluster
+/// pattern): chamber 0's pressure/volume plus total shaft torque. Bin 0 is
+/// chamber 0's firing TDC.
+#[derive(Clone, Debug, Default)]
+pub struct CycleTrace {
+    pub p: Vec<f32>,
+    pub v: Vec<f32>,
+    pub torque: Vec<f32>,
+}
+
 /// Per-frame snapshot for the engine view (see `Engine::view`).
 #[derive(Clone, Debug, Default)]
 pub struct ViewState {
@@ -225,7 +235,15 @@ pub struct Engine {
     /// Whether each exhaust valve was open last step (event-edge detect).
     evt_open: Vec<bool>,
     torque_ema: f64,
+    /// Cycle sampler bins (chamber-0 P/V, total torque) + first-visit flags.
+    trace_p: Vec<f64>,
+    trace_v: Vec<f64>,
+    trace_tq: Vec<f64>,
+    trace_seen: Vec<bool>,
 }
+
+/// Cycle sampler resolution (bins over the 720° cycle).
+const TRACE_BINS: usize = 512;
 
 fn xorshift_unit(rng: &mut u64) -> f64 {
     *rng ^= *rng << 13;
@@ -396,6 +414,10 @@ impl Engine {
             evt_gain: vec![1.0; n],
             evt_open: vec![false; n],
             torque_ema: 0.0,
+            trace_p: vec![0.0; TRACE_BINS],
+            trace_v: vec![0.0; TRACE_BINS],
+            trace_tq: vec![0.0; TRACE_BINS],
+            trace_seen: vec![false; TRACE_BINS],
             mech,
         })
     }
@@ -661,7 +683,25 @@ impl Engine {
         let ema = (dt / 0.3).min(1.0);
         self.torque_ema += ((t_gas - t_friction) - self.torque_ema) * ema;
 
+        // Cycle sampler: chamber 0's P/V and total torque into cycle-angle bins.
+        let phi0 = wrap(self.theta - self.mech.fire_angle(0), CYCLE);
+        let bin = ((phi0 / CYCLE * TRACE_BINS as f64) as usize).min(TRACE_BINS - 1);
+        let w = if self.trace_seen[bin] { 0.1 } else { 1.0 };
+        self.trace_seen[bin] = true;
+        self.trace_p[bin] += (self.chambers[0].pressure() - self.trace_p[bin]) * w;
+        self.trace_v[bin] += (self.chambers[0].geom - self.trace_v[bin]) * w;
+        self.trace_tq[bin] += ((t_gas - t_friction) - self.trace_tq[bin]) * w;
+
         (t_gas - t_friction + t_starter, tail_flow)
+    }
+
+    /// Snapshot of the cycle sampler for scopes (PV diagram, torque trace).
+    pub fn cycle_trace(&self) -> CycleTrace {
+        CycleTrace {
+            p: self.trace_p.iter().map(|&x| x as f32).collect(),
+            v: self.trace_v.iter().map(|&x| x as f32).collect(),
+            torque: self.trace_tq.iter().map(|&x| x as f32).collect(),
+        }
     }
 
     /// The default audio source: each bank's audio node, summed — the

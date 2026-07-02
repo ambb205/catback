@@ -38,6 +38,45 @@ fn plenum_mixture_approaches_config_afr() {
 }
 
 #[test]
+fn cycle_trace_fills_with_combustion_shape() {
+    let cfg = EngineConfig::load(std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../engines/i4_commuter.ron"
+    )))
+    .unwrap();
+    let mut pt = Powertrain::dyno(Engine::from_config(&cfg).unwrap());
+    let mut t = 0.0;
+    while t < 6.0 {
+        pt.engine.inputs.ignition = t >= 0.2;
+        pt.engine.inputs.starter = t >= 0.2 && pt.engine.rpm() < 400.0;
+        pt.engine.inputs.throttle = if t > 3.0 { 0.4 } else { 0.0 };
+        pt.step(DT);
+        t += DT;
+    }
+    let tr = pt.engine.cycle_trace();
+    assert_eq!(tr.p.len(), 512);
+    let p_max = tr.p.iter().cloned().fold(0.0f32, f32::max);
+    let p_min = tr.p.iter().cloned().fold(f32::MAX, f32::min);
+    assert!(p_max > 8e5, "combustion peak visible, got {p_max}");
+    assert!(p_min > 0.0 && p_min < 2e5, "intake stroke near ambient");
+    // Peak pressure must sit just after TDC-fire (bin 0): within the first
+    // eighth of the cycle (or wrapped just before it).
+    let peak_bin = tr
+        .p
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0;
+    assert!(
+        peak_bin < 64 || peak_bin > 480,
+        "peak near TDC, got bin {peak_bin}"
+    );
+    let t_max = tr.torque.iter().cloned().fold(f32::MIN, f32::max);
+    assert!(t_max > 0.0, "power strokes show positive torque");
+}
+
+#[test]
 fn friction_grows_with_cylinder_pressure() {
     // Same engine, same speed, wide-open vs closed throttle: peak cylinder
     // pressure differs hugely, so the load-friction term must too.
