@@ -25,7 +25,7 @@ const SHIFT_PENDING_S: f64 = 0.3;
 /// Driveline wind-up relaxation time constant in neutral (s).
 const NEUTRAL_RELAX: f64 = 0.02;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GearRequest {
     Up,
     Down,
