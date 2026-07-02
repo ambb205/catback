@@ -214,7 +214,7 @@ pub fn spawn(
                 }
 
                 chunks += 1;
-                if chunks % 4 == 0 {
+                if chunks.is_multiple_of(4) {
                     if let Ok(mut snap) = shared.lock() {
                         snap.gauges = pt.engine.gauges();
                         snap.view = pt.engine.view();

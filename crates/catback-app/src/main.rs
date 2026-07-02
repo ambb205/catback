@@ -38,6 +38,7 @@ struct App {
     pending_reload: Option<(PathBuf, Instant)>,
     status: String,
     controls: Controls,
+    cockpit: cockpit::CockpitState,
     /// Sticky torque-gauge full-scale; grows to fit whatever engine is loaded.
     torque_scale: f64,
     /// UI-side crank angle: advanced by ω each frame, nudged toward the sim's
@@ -176,8 +177,10 @@ impl App {
         let (watcher, watch_rx) =
             hotreload::watch(&[engines.as_path(), cars.as_path()]).context("watch config dirs")?;
 
-        let mut controls = Controls::default();
-        controls.audio = params_from(&engine_cfg);
+        let controls = Controls {
+            audio: params_from(&engine_cfg),
+            ..Default::default()
+        };
         Ok(Self {
             shared,
             tx,
@@ -187,6 +190,7 @@ impl App {
             pending_reload: None,
             status: format!("{status} · {chain_note}"),
             controls,
+            cockpit: cockpit::CockpitState::default(),
             torque_scale: 80.0,
             anim_theta: 0.0,
             turbo_spin: 0.0,
@@ -358,6 +362,7 @@ impl eframe::App for App {
             ui,
             &snap,
             &mut self.controls,
+            &mut self.cockpit,
             &self.status,
             self.torque_scale,
             self.anim_theta,

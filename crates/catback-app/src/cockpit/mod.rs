@@ -50,10 +50,19 @@ impl Default for Controls {
     }
 }
 
+/// Persistent cockpit-side state the App owns across frames.
+#[derive(Default)]
+pub struct CockpitState {
+    pub(crate) dyno: plots::DynoCurve,
+    pub(crate) last_engine: String,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     root: &mut Ui,
     snap: &UiSnapshot,
     controls: &mut Controls,
+    state: &mut CockpitState,
     status: &str,
     torque_scale: f64,
     anim_theta: f64,
@@ -65,6 +74,13 @@ pub fn draw(
         8000.0
     };
     let rpm_max = ((rev_limit * 1.2) / 1000.0).ceil() * 1000.0;
+    if snap.engine_name != state.last_engine {
+        state.last_engine = snap.engine_name.clone();
+        state.dyno.clear();
+    }
+    if snap.gauges.ignition {
+        state.dyno.record(snap.gauges.rpm, snap.gauges.torque_nm);
+    }
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
@@ -145,9 +161,10 @@ pub fn draw(
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let scope_w = (ui.available_width() - 566.0).max(300.0);
+                let scope_w = (ui.available_width() - 866.0).max(300.0);
                 plots::scope(ui, &snap.scope, scope_w, 150.0);
                 plots::combustion_panel(ui, snap, 250.0);
+                plots::dyno_panel(ui, &mut state.dyno, rev_limit, 300.0, 120.0);
                 panels::audio_panel(ui, controls, &snap.mic_label);
             });
         });
