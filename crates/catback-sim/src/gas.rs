@@ -157,18 +157,31 @@ pub fn orifice_mass_flow(p_up: f64, t_up: f64, p_down: f64, area: f64, cd: f64) 
     cd * area * p_up * flux
 }
 
-/// Exchange gas between two volumes through an orifice for one step.
+/// Per-step mass that exactly equalizes two volumes' pressures when moved
+/// from `from` to `to` carrying enthalpy cp·T_from (the analog of the
+/// reference's pressureEquilibriumMaxFlow): moving dm changes the pressures
+/// to (γ−1)(E_f − dm·cp·T_f)/V_f and (γ−1)(E_t + dm·cp·T_f)/V_t.
+fn equalizing_mass(from: &Volume, to: &Volume) -> f64 {
+    (from.energy * to.geom - to.energy * from.geom)
+        / (CP * from.temperature() * (from.geom + to.geom))
+}
+
+/// Exchange gas between two volumes through an orifice for one step, never
+/// moving past pressure equality within the step (explicit-integration guard
+/// for big valve areas into near-TDC chamber volumes).
 /// Returns the signed mass flow rate `a → b` in kg/s.
 pub fn exchange(a: &mut Volume, b: &mut Volume, area: f64, cd: f64, dt: f64) -> f64 {
     let (pa, pb) = (a.pressure(), b.pressure());
     if pa >= pb {
         let mdot = orifice_mass_flow(pa, a.temperature(), pb, area, cd);
-        transfer(a, b, mdot * dt);
-        mdot
+        let dm = (mdot * dt).min(equalizing_mass(a, b).max(0.0));
+        transfer(a, b, dm);
+        dm / dt
     } else {
         let mdot = orifice_mass_flow(pb, b.temperature(), pa, area, cd);
-        transfer(b, a, mdot * dt);
-        -mdot
+        let dm = (mdot * dt).min(equalizing_mass(b, a).max(0.0));
+        transfer(b, a, dm);
+        -dm / dt
     }
 }
 
@@ -644,6 +657,24 @@ mod tests {
         assert!((a.fuel + b.fuel - f0).abs() < 1e-12);
         assert!((a.o2 + b.o2 - o0).abs() < 1e-12);
         assert!((a.pressure() - b.pressure()).abs() < 500.0, "fully equalized");
+    }
+
+    #[test]
+    fn one_giant_step_cannot_overshoot_equalization() {
+        // Enormous orifice into a tiny receiver (a near-TDC chamber), long
+        // dt: even the 0.25·mass transfer cap lets hot donor gas slam the
+        // receiver far past pressure equality in a single step.
+        let mut a = Volume::new(1e-4, 6.0 * P_ATM, 1500.0);
+        let mut b = Volume::new(1e-6, P_ATM, T_ATM);
+        exchange(&mut a, &mut b, 1e-2, 1.0, 1e-3);
+        a.apply();
+        b.apply();
+        assert!(
+            a.pressure() >= b.pressure() - 1.0,
+            "donor may reach but never undershoot the receiver: {} vs {}",
+            a.pressure(),
+            b.pressure()
+        );
     }
 
     #[test]
