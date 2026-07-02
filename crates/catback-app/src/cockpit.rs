@@ -492,6 +492,20 @@ fn side_panel(ui: &mut Ui, snap: &UiSnapshot, controls: &mut Controls) {
             led(ui, snap.gauges.starter, "STARTER");
             ui.add_space(10.0);
             bar(ui, "THROTTLE", snap.gauges.throttle as f32, CYAN);
+            // Fuel/AFR readout (stopgap until the combustion panel lands).
+            ui.label(mono(
+                &format!("AFR {:>4.1}  φ {:>4.2}", snap.gauges.afr, snap.gauges.phi),
+                12.0,
+                DIM,
+            ));
+            ui.label(mono(
+                &format!(
+                    "FUEL {:>5.2} g/s  Σ {:>6.1} g",
+                    snap.gauges.fuel_gs, snap.gauges.fuel_total_g
+                ),
+                12.0,
+                DIM,
+            ));
             match &snap.drive {
                 Some(d) => {
                     bar(ui, "CLUTCH", d.clutch as f32, ACCENT);

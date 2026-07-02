@@ -48,6 +48,12 @@ pub struct Gauges {
     pub ignition: bool,
     pub starter: bool,
     pub rev_limit_rpm: f64,
+    /// Commanded air:fuel ratio and equivalence ratio at chamber 0's last spark.
+    pub afr: f64,
+    pub phi: f64,
+    /// Injector flow (g/s) and trip total (g).
+    pub fuel_gs: f64,
+    pub fuel_total_g: f64,
     /// `Some` when the engine has a Turbo.
     pub turbo: Option<TurboState>,
 }
@@ -775,6 +781,10 @@ impl Engine {
             ignition: self.inputs.ignition,
             starter: self.inputs.starter,
             rev_limit_rpm: self.rev_limit_rpm,
+            afr: self.afr,
+            phi: self.combustion.last_phi(),
+            fuel_gs: self.fuel_flow_gs(),
+            fuel_total_g: self.fuel_total_g(),
             turbo: self.turbo_state(),
         }
     }
