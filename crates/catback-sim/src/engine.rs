@@ -627,6 +627,7 @@ impl Engine {
                 self.inputs.ignition,
                 self.omega,
                 map_pa,
+                dt,
             );
             let ch = &mut self.chambers[i];
             let t = ch.temperature();

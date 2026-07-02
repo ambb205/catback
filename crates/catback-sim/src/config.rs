@@ -243,6 +243,15 @@ pub struct IgnitionConfig {
     pub timing_deg_btdc: f64,
     pub burn_duration_deg: f64,
     pub rev_limit_rpm: f64,
+    /// Spark-cut hold after touching the rev limit, seconds. The dwell —
+    /// sparks stay off even as rpm falls back — is the limiter's bounce-bark
+    /// texture (engine-sim ships 0.5 s; that reads slow, we default 0.1).
+    #[serde(default = "default_limiter_hold")]
+    pub limiter_hold_s: f64,
+}
+
+fn default_limiter_hold() -> f64 {
+    0.10
 }
 
 /// Charge is treated as premixed at stoichiometry set by `afr`; energy released

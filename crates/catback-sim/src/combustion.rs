@@ -28,6 +28,9 @@ pub struct Combustion {
     afr: f64,
     ofr: f64,
     rev_limit: f64,
+    /// Spark-cut dwell after touching the limiter, and its countdown.
+    limiter_hold: f64,
+    limit_timer: f64,
     burns: Vec<Option<Burn>>,
     /// Equivalence ratio at chamber 0's most recent spark (telemetry).
     last_phi: f64,
@@ -65,6 +68,8 @@ impl Combustion {
             afr: fuel.afr,
             ofr: crate::gas::ofr_stoich(fuel.afr),
             rev_limit: ign.rev_limit_rpm * TAU / 60.0,
+            limiter_hold: ign.limiter_hold_s,
+            limit_timer: 0.0,
             burns: (0..chambers).map(|_| None).collect(),
             last_phi: 1.0,
             rng: 0x9E37_79B9_7F4A_7C15,
@@ -112,9 +117,18 @@ impl Combustion {
         ignition_on: bool,
         omega: f64,
         map_pa: f64,
+        dt: f64,
     ) {
+        // Timed limiter: touching the rev limit arms a spark-cut dwell that
+        // outlasts the overspeed — the bounce-bark texture. (Called once per
+        // chamber per step; only decrement on chamber 0.)
+        if omega >= self.rev_limit {
+            self.limit_timer = self.limiter_hold;
+        } else if i == 0 {
+            self.limit_timer = (self.limit_timer - dt).max(0.0);
+        }
         let dphi = phi - phi_prev;
-        if self.burns[i].is_none() && ignition_on && omega > 0.0 && omega < self.rev_limit {
+        if self.burns[i].is_none() && ignition_on && omega > 0.0 && self.limit_timer <= 0.0 {
             // Fire if the spark angle was crossed during this step.
             let to_spark = wrap(self.spark - phi_prev, CYCLE);
             if to_spark <= dphi {
@@ -184,6 +198,7 @@ mod tests {
                 timing_deg_btdc: 20.0,
                 burn_duration_deg: 60.0,
                 rev_limit_rpm: 8000.0,
+                limiter_hold_s: 0.1,
             },
             &FuelConfig {
                 afr: 14.7,
@@ -202,7 +217,7 @@ mod tests {
         for _ in 0..48_000 {
             let phi_prev = phi;
             phi += omega * dt;
-            c.step(0, phi_prev, phi, ch, true, omega, P_ATM);
+            c.step(0, phi_prev, phi, ch, true, omega, P_ATM, dt);
             ch.apply();
             // The spark sits near the end of the cycle (CYCLE − advance), so
             // run half a cycle beyond it to let the whole burn window play out.
@@ -226,6 +241,38 @@ mod tests {
         assert!(ch.fuel < 0.35 * f0, "most fuel consumed (q_mult may trim some)");
         let phi = c.last_phi();
         assert!((phi - 1.0).abs() < 0.05, "stoich charge reads phi≈1, got {phi}");
+    }
+
+    #[test]
+    fn limiter_holds_sparks_after_rpm_falls_back() {
+        let mut c = combustion(); // rev_limit 8000 rpm ≈ 838 rad/s
+        let dt = 1.0 / 48_000.0;
+        let mut ch = Volume::new(3e-4, 10.0 * P_ATM, 700.0);
+        let fuel_frac = 1.0 / (1.0 + 14.7);
+        ch.fuel = ch.mass * fuel_frac;
+        ch.o2 = ch.mass * (1.0 - fuel_frac) * crate::gas::O2_MASS_FRAC_AIR;
+        // One step over the limit arms the timer.
+        c.step(0, 0.0, 900.0 * dt, &mut ch, true, 900.0, P_ATM, dt);
+        // Now well below the limit but inside the hold: sweeping across the
+        // spark angle must NOT light.
+        let e0 = ch.energy;
+        let omega = 400.0;
+        let mut phi = 900.0 * dt;
+        for _ in 0..((0.05 / dt) as usize) {
+            let p = phi;
+            phi += omega * dt;
+            c.step(0, p, phi, &mut ch, true, omega, P_ATM, dt);
+            ch.apply();
+        }
+        assert!(ch.energy < e0 * 1.02, "hold window suppresses the spark");
+        // After the hold expires, the same sweep lights.
+        for _ in 0..((0.3 / dt) as usize) {
+            let p = phi;
+            phi += omega * dt;
+            c.step(0, p, phi, &mut ch, true, omega, P_ATM, dt);
+            ch.apply();
+        }
+        assert!(ch.energy > e0 * 1.2, "sparks resume after the hold");
     }
 
     #[test]
