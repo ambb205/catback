@@ -113,8 +113,10 @@ equivalence ratio φ outside ~[0.5, 1.9] (Ange's window), where
 ### UI face
 
 `Gauges` gains a fuel block: instantaneous fuel flow (g/s), trip total (g),
-commanded AFR, and actual φ at spark for chamber 1. A new cockpit cluster
-displays it (see P8, Tier 2, which builds the panel it lives in).
+commanded AFR, and actual φ at spark for chamber 1. Tier 3 ships a minimal
+text readout of these in the existing gauge area (so the tier's ear gate can
+see fueling); the proper fuel/AFR cluster arrives with the Tier 2 combustion
+panel (P8) and replaces the readout.
 
 ### Validation
 
@@ -167,11 +169,11 @@ harness sweep plus Allen's ear gate the constants.
 Chen–Flynn-style peak-pressure term added to crank friction:
 
 ```
-t_friction += k_load · p_peak_gauge
+t_friction += k_load · p_peak_gauge        // k_load in Nm/bar, p in bar gauge
 ```
 
-`p_peak_gauge` is the per-cycle peak chamber pressure tracked as an EMA
-across chambers; `k_load` is a new `CrankConfig` field
+`p_peak_gauge` is the mean of the per-chamber cycle-peak pressures,
+EMA-smoothed over ~2 cycles; `k_load` is a new `CrankConfig` field
 (`friction_load_nm_per_bar`, serde default small enough that NA engines are
 barely affected). Under boost, mechanical losses grow honestly. Pull/spool
 bands re-verified; configs retuned if a band slips.
