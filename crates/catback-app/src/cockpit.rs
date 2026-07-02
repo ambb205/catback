@@ -22,6 +22,9 @@ pub struct Controls {
     pub ignition: bool,
     pub starter: bool,
     pub dyno: f32,
+    /// Dyno speed hold: engage + target rpm (PI brake servo in the sim).
+    pub dyno_hold: bool,
+    pub dyno_rpm: f32,
     pub audio: AudioParams,
     pub audio_changed: bool,
     pub assists: AssistToggles,
@@ -35,6 +38,8 @@ impl Default for Controls {
             ignition: false,
             starter: false,
             dyno: 0.0,
+            dyno_hold: false,
+            dyno_rpm: 3000.0,
             audio: AudioParams::default(),
             audio_changed: false,
             assists: AssistToggles::default(),
@@ -611,10 +616,19 @@ fn side_panel(ui: &mut Ui, snap: &UiSnapshot, controls: &mut Controls) {
                     bar(ui, "DYNO LOAD", controls.dyno / 60.0, ACCENT);
                     ui.add_space(6.0);
                     ui.spacing_mut().slider_width = 160.0;
-                    ui.add(
+                    ui.add_enabled(
+                        !controls.dyno_hold,
                         egui::Slider::new(&mut controls.dyno, 0.0..=60.0)
                             .text(mono("NM", 11.0, DIM)),
                     );
+                    ui.checkbox(&mut controls.dyno_hold, mono("HOLD RPM", 11.0, DIM));
+                    if controls.dyno_hold {
+                        let max = (snap.gauges.rev_limit_rpm as f32).max(1000.0);
+                        ui.add(
+                            egui::Slider::new(&mut controls.dyno_rpm, 500.0..=max)
+                                .text(mono("RPM", 11.0, DIM)),
+                        );
+                    }
                     ui.add_space(14.0);
                     for hint in ["[W]  THROTTLE", "[S]  STARTER (HOLD)", "[I]  IGNITION"] {
                         ui.label(mono(hint, 12.0, DIM));

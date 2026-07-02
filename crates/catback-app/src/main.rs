@@ -301,7 +301,13 @@ impl App {
         let _ = self.tx.send(Command::Ignition(self.controls.ignition));
         let _ = self.tx.send(Command::ClutchKey(clutch));
         let _ = self.tx.send(Command::BrakeKey(brake));
-        let _ = self.tx.send(Command::Dyno(self.controls.dyno as f64));
+        if self.controls.dyno_hold {
+            let _ = self
+                .tx
+                .send(Command::DynoHold(Some(self.controls.dyno_rpm as f64)));
+        } else {
+            let _ = self.tx.send(Command::Dyno(self.controls.dyno as f64));
+        }
         if self.controls.audio_changed {
             let _ = self.tx.send(Command::Audio(self.controls.audio));
             self.controls.audio_changed = false;

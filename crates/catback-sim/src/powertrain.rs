@@ -300,9 +300,26 @@ impl Car {
     }
 }
 
+/// Speed-hold setpoint: PI-servoed brake, absorb-only (no motoring).
+#[derive(Clone, Copy, Debug)]
+pub struct DynoHold {
+    pub rpm: f64,
+    pub max_nm: f64,
+}
+
+/// The Dyno Brake: a manual torque setpoint, or a PI speed hold that servos
+/// the brake to pin a target rpm (set rpm, read torque — a real
+/// absorption-dyno sweep).
+#[derive(Default)]
+pub struct Dyno {
+    pub brake_nm: f64,
+    pub hold: Option<DynoHold>,
+    i_acc: f64,
+}
+
 /// What the crank is loaded by: the Dyno Brake, or a Car.
 pub enum Rig {
-    Dyno { brake_nm: f64 },
+    Dyno(Dyno),
     Car(Car),
 }
 
@@ -316,7 +333,7 @@ impl Powertrain {
     pub fn dyno(engine: Engine) -> Self {
         Self {
             engine,
-            rig: Rig::Dyno { brake_nm: 0.0 },
+            rig: Rig::Dyno(Dyno::default()),
         }
     }
 
@@ -332,11 +349,18 @@ impl Powertrain {
     /// the raw audio source signal (ADR-0001).
     pub fn step(&mut self, dt: f64) -> f64 {
         match &mut self.rig {
-            Rig::Dyno { brake_nm } => {
+            Rig::Dyno(dyno) => {
                 let (t_shaft, flow) = self.engine.step_gas(dt);
                 let (theta, omega) = self.engine.crank();
+                if let Some(h) = dyno.hold {
+                    // PI on the brake (promoted from examples/steady.rs):
+                    // positive error (rpm high) -> more brake. Absorb-only.
+                    let err = self.engine.rpm() - h.rpm;
+                    dyno.i_acc = (dyno.i_acc + err * dt).clamp(-4000.0, 4000.0);
+                    dyno.brake_nm = (0.35 * err + 0.9 * dyno.i_acc).clamp(0.0, h.max_nm);
+                }
                 // tanh gives the brake a smooth sign so the crank can settle at rest.
-                let t_net = t_shaft - brake_nm.max(0.0) * (omega * 2.0).tanh();
+                let t_net = t_shaft - dyno.brake_nm.max(0.0) * (omega * 2.0).tanh();
                 let omega = omega + t_net / self.engine.inertia() * dt;
                 let theta = wrap(theta + omega * dt, CYCLE);
                 self.engine.set_crank(theta, omega);
@@ -346,16 +370,38 @@ impl Powertrain {
         }
     }
 
-    /// Dyno brake setpoint; ignored in a Car rig.
+    /// Dyno brake setpoint; clears any speed hold. Ignored in a Car rig.
     pub fn set_dyno(&mut self, nm: f64) {
-        if let Rig::Dyno { brake_nm } = &mut self.rig {
-            *brake_nm = nm;
+        if let Rig::Dyno(dyno) = &mut self.rig {
+            dyno.brake_nm = nm;
+            dyno.hold = None;
+        }
+    }
+
+    /// Engage the PI speed hold: pin `rpm`, absorbing up to `max_nm`.
+    /// Re-sending an unchanged setpoint keeps the integrator (the app sends
+    /// its controls every frame).
+    pub fn set_dyno_hold(&mut self, rpm: f64, max_nm: f64) {
+        if let Rig::Dyno(dyno) = &mut self.rig {
+            let same = dyno
+                .hold
+                .is_some_and(|h| (h.rpm - rpm).abs() < 1e-9 && (h.max_nm - max_nm).abs() < 1e-9);
+            dyno.hold = Some(DynoHold { rpm, max_nm });
+            if !same {
+                dyno.i_acc = 0.0;
+            }
+        }
+    }
+
+    pub fn clear_dyno_hold(&mut self) {
+        if let Rig::Dyno(dyno) = &mut self.rig {
+            dyno.hold = None;
         }
     }
 
     pub fn dyno_nm(&self) -> f64 {
         match &self.rig {
-            Rig::Dyno { brake_nm } => *brake_nm,
+            Rig::Dyno(dyno) => dyno.brake_nm,
             Rig::Car(_) => 0.0,
         }
     }

@@ -148,19 +148,14 @@ fn main() {
         ];
 
         pt.engine.inputs.throttle = throttle;
-        let mut dyno = pt.dyno_nm();
+        // Speed-hold dyno (the PI lives in Powertrain now): pin the target,
+        // read the brake torque back for the printout.
+        pt.set_dyno_hold(target, 2000.0);
         let mut rpm_acc = 0.0f64;
         let mut rpm_n = 0usize;
-        let (mut te, mut i_acc) = (0.0f64, 0.0f64);
         let mut phase_t = 0.0f64;
         while phase_t < SETTLE_S + CAPTURE_S {
-            // PI on the dyno brake: positive error (rpm high) -> more brake.
-            let err = pt.engine.rpm() - target;
-            i_acc = (i_acc + err * DT).clamp(-4000.0, 4000.0);
-            dyno = (0.35 * err + 0.9 * i_acc).clamp(0.0, 2000.0);
-            pt.set_dyno(dyno);
             let flow = pt.step(DT) as f32;
-            te += DT;
             let capturing = phase_t >= SETTLE_S;
             for s in &mut stages {
                 let y = match &mut s.chain {
@@ -177,7 +172,7 @@ fn main() {
             }
             phase_t += DT;
         }
-        let _ = te;
+        let dyno = pt.dyno_nm();
         let rpm = rpm_acc / rpm_n as f64;
         let f_cycle = rpm / 120.0;
         println!(

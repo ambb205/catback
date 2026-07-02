@@ -38,6 +38,35 @@ fn plenum_mixture_approaches_config_afr() {
 }
 
 #[test]
+fn dyno_hold_pins_rpm_under_wot() {
+    let cfg = EngineConfig::load(std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../engines/i4_commuter.ron"
+    )))
+    .unwrap();
+    let mut pt = Powertrain::dyno(Engine::from_config(&cfg).unwrap());
+    let mut t = 0.0;
+    while t < 3.0 {
+        pt.engine.inputs.ignition = t >= 0.2;
+        pt.engine.inputs.starter = t >= 0.2 && pt.engine.rpm() < 400.0;
+        pt.step(DT);
+        t += DT;
+    }
+    pt.engine.inputs.throttle = 0.85;
+    pt.set_dyno_hold(3500.0, 2000.0);
+    while t < 8.0 {
+        pt.step(DT);
+        t += DT;
+    }
+    assert!(
+        (pt.engine.rpm() - 3500.0).abs() < 150.0,
+        "hold missed: {:.0} rpm",
+        pt.engine.rpm()
+    );
+    assert!(pt.dyno_nm() > 10.0, "brake is doing work");
+}
+
+#[test]
 fn cycle_trace_fills_with_combustion_shape() {
     let cfg = EngineConfig::load(std::path::Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),

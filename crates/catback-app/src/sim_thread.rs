@@ -21,6 +21,9 @@ pub enum Command {
     Ignition(bool),
     Starter(bool),
     Dyno(f64),
+    /// `Some(rpm)`: engage the PI speed hold (absorb up to 2000 Nm);
+    /// `None`: release it.
+    DynoHold(Option<f64>),
     /// Clutch pedal key state (held = pedal down).
     ClutchKey(bool),
     /// Brake pedal key state.
@@ -96,6 +99,8 @@ pub fn spawn(
                         Command::Ignition(b) => pt.engine.inputs.ignition = b,
                         Command::Starter(b) => pt.engine.inputs.starter = b,
                         Command::Dyno(v) => pt.set_dyno(v),
+                        Command::DynoHold(Some(rpm)) => pt.set_dyno_hold(rpm, 2000.0),
+                        Command::DynoHold(None) => pt.clear_dyno_hold(),
                         Command::ClutchKey(b) => driver.intent.clutch_key = b,
                         Command::BrakeKey(b) => driver.intent.brake_key = b,
                         Command::Shift(req) => driver.request_gear(&mut pt, req),
@@ -105,7 +110,10 @@ pub fn spawn(
                             }
                         }
                         Command::ToggleRig => {
-                            match std::mem::replace(&mut pt.rig, Rig::Dyno { brake_nm: 0.0 }) {
+                            match std::mem::replace(
+                                &mut pt.rig,
+                                Rig::Dyno(catback_sim::Dyno::default()),
+                            ) {
                                 Rig::Car(c) => {
                                     parked_car = Some(c);
                                     status = "rig: dyno (car parked)".into();

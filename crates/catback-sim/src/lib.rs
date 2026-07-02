@@ -11,7 +11,7 @@ pub use config::{CarConfig, EngineConfig};
 pub use engine::{
     BankView, CycleTrace, Engine, Gauges, Inputs, MicTap, TurboBankView, TurboState, ViewState,
 };
-pub use powertrain::{Car, DriveInputs, DriveView, GearRequest, Powertrain, Rig};
+pub use powertrain::{Car, DriveInputs, DriveView, Dyno, DynoHold, GearRequest, Powertrain, Rig};
 pub use turbo::Turbo;
 
 /// Fixed simulation rate. The audio path resamples from this to the device rate.
