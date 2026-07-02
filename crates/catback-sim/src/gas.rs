@@ -1,7 +1,10 @@
 //! Lumped-parameter (0D) gas volumes and compressible orifice flow (ADR-0003).
 //!
-//! Working fluid is treated as air with constant properties. Composition is
-//! tracked as one scalar: the mass of unburned "fresh" charge in each volume.
+//! Working fluid is treated as air with constant properties (composition
+//! drives chemistry only, never the equation of state — ADR-0013).
+//! Composition is two species masses per volume: unburned fuel and O₂;
+//! inert (N₂ + combustion products) is the remainder, so species sum to
+//! total mass by construction.
 
 pub const R_AIR: f64 = 287.0;
 pub const GAMMA: f64 = 1.4;
@@ -13,6 +16,22 @@ pub const T_ATM: f64 = 293.0;
 const T_MIN: f64 = 150.0;
 const T_MAX: f64 = 3600.0;
 
+/// Mass fraction of O2 in dry air.
+pub const O2_MASS_FRAC_AIR: f64 = 0.232;
+
+/// Stoichiometric oxygen demand, kg O2 per kg fuel, for an air:fuel mass
+/// ratio `afr`: the O2 carried by a stoichiometric charge's air.
+pub fn ofr_stoich(afr: f64) -> f64 {
+    O2_MASS_FRAC_AIR * afr
+}
+
+/// Species fractions of a withdrawn parcel (fractions of its mass).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MixFrac {
+    pub fuel: f64,
+    pub o2: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Volume {
     /// Geometric volume, m³. Chambers update this every step; plena are fixed.
@@ -21,12 +40,15 @@ pub struct Volume {
     pub mass: f64,
     /// Internal energy, J.
     pub energy: f64,
-    /// Mass of unburned charge within `mass`, kg.
-    pub fresh: f64,
+    /// Unburned fuel vapor within `mass`, kg.
+    pub fuel: f64,
+    /// Oxygen within `mass`, kg. Inert (N₂ + products) is `mass − fuel − o2`.
+    pub o2: f64,
     // Per-step accumulators, applied together so flow order within a step doesn't matter.
     dm: f64,
     de: f64,
-    dfresh: f64,
+    dfuel: f64,
+    do2: f64,
 }
 
 impl Volume {
@@ -40,10 +62,12 @@ impl Volume {
             geom,
             mass,
             energy: mass * CV * t,
-            fresh: 0.0,
+            fuel: 0.0,
+            o2: O2_MASS_FRAC_AIR * mass,
             dm: 0.0,
             de: 0.0,
-            dfresh: 0.0,
+            dfuel: 0.0,
+            do2: 0.0,
         }
     }
 
@@ -59,30 +83,41 @@ impl Volume {
         self.de += joules;
     }
 
-    pub fn burn_fresh(&mut self, kg: f64, q_per_kg: f64) {
-        self.dfresh -= kg;
-        self.de += kg * q_per_kg;
+    /// Burn up to `dm_fuel` kg of fuel against available O2 (`ofr` kg-O2 per
+    /// kg-fuel), releasing `q_per_kg_fuel` J per kg burned. Products join the
+    /// implicit inert pool. Returns the fuel actually burned.
+    pub fn react(&mut self, dm_fuel: f64, ofr: f64, q_per_kg_fuel: f64) -> f64 {
+        let burned = dm_fuel.min(self.fuel).min(self.o2 / ofr).max(0.0);
+        self.dfuel -= burned;
+        self.do2 -= burned * ofr;
+        self.de += burned * q_per_kg_fuel;
+        burned
     }
 
     /// Queue removal of up to `dm` kg (capped at a quarter of current mass —
     /// the same stability guard as `transfer`). Returns (actual kg, enthalpy
-    /// J/kg, fresh fraction) so a machine can deposit it elsewhere with work
-    /// added or extracted en route (compressor, turbine).
-    pub fn withdraw(&mut self, dm: f64) -> (f64, f64, f64) {
+    /// J/kg, species fractions) so a machine can deposit it elsewhere with
+    /// work added or extracted en route (compressor, turbine).
+    pub fn withdraw(&mut self, dm: f64) -> (f64, f64, MixFrac) {
         let dm = dm.clamp(0.0, 0.25 * self.mass);
         let h = CP * self.temperature();
-        let fresh = (self.fresh / self.mass).clamp(0.0, 1.0);
+        let mix = MixFrac {
+            fuel: (self.fuel / self.mass).clamp(0.0, 1.0),
+            o2: (self.o2 / self.mass).clamp(0.0, 1.0),
+        };
         self.dm -= dm;
         self.de -= dm * h;
-        self.dfresh -= dm * fresh;
-        (dm, h, fresh)
+        self.dfuel -= dm * mix.fuel;
+        self.do2 -= dm * mix.o2;
+        (dm, h, mix)
     }
 
     /// Queue arrival of `dm` kg carrying `h_per_kg` enthalpy.
-    pub fn deposit(&mut self, dm: f64, h_per_kg: f64, fresh_frac: f64) {
+    pub fn deposit(&mut self, dm: f64, h_per_kg: f64, mix: MixFrac) {
         self.dm += dm;
         self.de += dm * h_per_kg;
-        self.dfresh += dm * fresh_frac.clamp(0.0, 1.0);
+        self.dfuel += dm * mix.fuel.clamp(0.0, 1.0);
+        self.do2 += dm * mix.o2.clamp(0.0, 1.0);
     }
 
     /// Apply accumulated flow/heat deltas, with floors that keep the state physical
@@ -96,10 +131,12 @@ impl Volume {
         } else if t > T_MAX {
             self.energy = self.mass * CV * T_MAX;
         }
-        self.fresh = (self.fresh + self.dfresh).clamp(0.0, self.mass);
+        self.fuel = (self.fuel + self.dfuel).clamp(0.0, self.mass);
+        self.o2 = (self.o2 + self.do2).clamp(0.0, (self.mass - self.fuel).max(0.0));
         self.dm = 0.0;
         self.de = 0.0;
-        self.dfresh = 0.0;
+        self.dfuel = 0.0;
+        self.do2 = 0.0;
     }
 }
 
@@ -149,9 +186,11 @@ pub struct Pipe {
     area: f64,
     dx: f64,
     diameter: f64,
-    /// Heat released per kg of fresh charge that autoignites in a hot cell
-    /// (decel pops and burble). Zero disables afterburn.
+    /// Heat released per kg of *fuel* that autoignites in a hot cell (decel
+    /// pops and burble). Zero disables afterburn.
     q_afterburn: f64,
+    /// Stoichiometric O2:fuel mass ratio for afterburn (see `ofr_stoich`).
+    ofr: f64,
     /// Scales linear wall/friction losses for pipes that intentionally need
     /// more flow resistance.
     friction_mult: f64,
@@ -165,14 +204,18 @@ const AFTERBURN_RATE: f64 = 80.0;
 /// a small pipe cell at combustion-chamber temperatures.
 const AFTERBURN_T_CAP: f64 = 2300.0;
 
-/// Autoignition of unburned charge in a hot volume (exhaust afterfire).
-pub fn afterburn(v: &mut Volume, q_per_kg: f64, dt: f64) {
-    if q_per_kg > 0.0 && v.fresh > 1e-9 {
+/// Autoignition of unburned fuel in a hot volume (exhaust afterfire).
+/// `AFTERBURN_RATE` consumes a fraction of the cell's *fuel* per second and
+/// `q_per_kg_fuel` is per kg fuel — the heat rate matches the old per-charge
+/// accounting (the fuel pool is 1/(1+afr) of the charge, q is (1+afr)×).
+/// O2-limited via `react`: a rich slug cannot burn to completion.
+pub fn afterburn(v: &mut Volume, ofr: f64, q_per_kg_fuel: f64, dt: f64) {
+    if q_per_kg_fuel > 0.0 && v.fuel > 1e-12 {
         let t = v.temperature();
         if t > AFTERBURN_TEMP && t < AFTERBURN_T_CAP {
-            let dm = v.fresh * (AFTERBURN_RATE * dt).min(1.0);
-            let dm_cap = v.mass * CV * (AFTERBURN_T_CAP - t) / q_per_kg;
-            v.burn_fresh(dm.min(dm_cap.max(0.0)), q_per_kg);
+            let dm = v.fuel * (AFTERBURN_RATE * dt).min(1.0);
+            let dm_cap = v.mass * CV * (AFTERBURN_T_CAP - t) / q_per_kg_fuel;
+            v.react(dm.min(dm_cap.max(0.0)), ofr, q_per_kg_fuel);
         }
     }
 }
@@ -202,7 +245,7 @@ const PIPE_WALL_TEMP: f64 = 500.0;
 const PIPE_COOL_RATE: f64 = 2.0;
 
 impl Pipe {
-    pub fn new(length: f64, diameter: f64, q_afterburn: f64) -> Result<Self, String> {
+    pub fn new(length: f64, diameter: f64, q_afterburn: f64, ofr: f64) -> Result<Self, String> {
         if length <= 0.0 || diameter <= 0.0 {
             return Err("pipe needs positive length and diameter".into());
         }
@@ -219,6 +262,7 @@ impl Pipe {
             dx,
             diameter,
             q_afterburn,
+            ofr,
             friction_mult: 1.0,
         })
     }
@@ -343,7 +387,7 @@ impl Pipe {
             if t > PIPE_WALL_TEMP {
                 cell.add_heat(-PIPE_COOL_RATE * cell.mass * CV * (t - PIPE_WALL_TEMP) * dt);
             }
-            afterburn(cell, self.q_afterburn, dt);
+            afterburn(cell, self.ofr, self.q_afterburn, dt);
             cell.apply();
         }
         self.flows[n]
@@ -379,13 +423,16 @@ fn transfer(from: &mut Volume, to: &mut Volume, dm: f64) {
         return;
     }
     let h = CP * from.temperature();
-    let fresh_frac = (from.fresh / from.mass).clamp(0.0, 1.0);
+    let fuel_frac = (from.fuel / from.mass).clamp(0.0, 1.0);
+    let o2_frac = (from.o2 / from.mass).clamp(0.0, 1.0);
     from.dm -= dm;
     from.de -= dm * h;
-    from.dfresh -= dm * fresh_frac;
+    from.dfuel -= dm * fuel_frac;
+    from.do2 -= dm * o2_frac;
     to.dm += dm;
     to.de += dm * h;
-    to.dfresh += dm * fresh_frac;
+    to.dfuel += dm * fuel_frac;
+    to.do2 += dm * o2_frac;
 }
 
 #[cfg(test)]
@@ -397,8 +444,8 @@ mod tests {
         let mut a = Volume::new(1e-3, 2.0 * P_ATM, 600.0);
         let mut b = Volume::new_ambient(1e-3);
         let (m0, e0) = (a.mass + b.mass, a.energy + b.energy);
-        let (dm, h, fresh) = a.withdraw(1e-4);
-        b.deposit(dm, h, fresh);
+        let (dm, h, mix) = a.withdraw(1e-4);
+        b.deposit(dm, h, mix);
         a.apply();
         b.apply();
         assert!((a.mass + b.mass - m0).abs() < 1e-15);
@@ -412,9 +459,9 @@ mod tests {
         let mut a = Volume::new_ambient(1e-3);
         let mut b = Volume::new_ambient(1e-3);
         let e0 = a.energy + b.energy;
-        let (dm, h, fresh) = a.withdraw(1e-5);
+        let (dm, h, mix) = a.withdraw(1e-5);
         let work_per_kg = 50_000.0;
-        b.deposit(dm, h + work_per_kg, fresh);
+        b.deposit(dm, h + work_per_kg, mix);
         a.apply();
         b.apply();
         assert!((a.energy + b.energy - e0 - dm * work_per_kg).abs() < 1e-9);
@@ -448,7 +495,7 @@ mod tests {
 
     #[test]
     fn closed_pipe_conserves_mass_exactly() {
-        let mut pipe = Pipe::new(0.5, 0.04, 0.0).unwrap();
+        let mut pipe = Pipe::new(0.5, 0.04, 0.0, ofr_stoich(14.7)).unwrap();
         pipe.cells[0].energy *= 1.3;
         let m0 = pipe.total_mass();
         for _ in 0..2000 {
@@ -461,7 +508,7 @@ mod tests {
     #[test]
     fn pipe_propagates_waves_at_sound_speed() {
         let length = 1.0;
-        let mut pipe = Pipe::new(length, 0.05, 0.0).unwrap();
+        let mut pipe = Pipe::new(length, 0.05, 0.0, ofr_stoich(14.7)).unwrap();
         let mut inlet = Volume::new_ambient(1.0);
         let mut outlet = Volume::new_ambient(1.0);
         // Pop the inlet cell +20 kPa and time the pulse's arrival at the far end.
@@ -492,6 +539,51 @@ mod tests {
             (peak_at - expected).abs() < 0.4 * expected,
             "pulse arrived at {peak_at:.4}s, expected ≈{expected:.4}s"
         );
+    }
+
+    #[test]
+    fn react_is_fuel_and_o2_limited() {
+        let ofr = ofr_stoich(14.7); // ≈ 3.41 kg O2 per kg fuel
+        // Fuel-limited: plenty of O2.
+        let mut v = Volume::new_ambient(1e-3);
+        v.fuel = 1e-6;
+        let burned = v.react(1.0, ofr, 44e6);
+        v.apply();
+        assert!((burned - 1e-6).abs() < 1e-18);
+        assert!(v.fuel < 1e-15, "all fuel consumed");
+        // O2-limited: rich charge cannot burn out.
+        let mut v = Volume::new_ambient(1e-3);
+        let o2_0 = v.o2;
+        v.fuel = v.o2; // far richer than stoich
+        let burned = v.react(v.fuel, ofr, 44e6);
+        v.apply();
+        assert!((burned - o2_0 / ofr).abs() < 1e-15, "O2 caps the burn");
+        assert!(v.fuel > 1e-9, "unburned fuel remains");
+        assert!(v.o2 < 1e-12, "O2 exhausted");
+    }
+
+    #[test]
+    fn transfer_carries_species_conservatively() {
+        let mut a = Volume::new(1e-3, 2.0 * P_ATM, 600.0);
+        a.fuel = 0.1 * a.mass;
+        a.o2 = 0.2 * a.mass;
+        let mut b = Volume::new_ambient(1e-3);
+        let (f0, o0) = (a.fuel + b.fuel, a.o2 + b.o2);
+        for _ in 0..200 {
+            exchange(&mut a, &mut b, 1e-4, 0.7, 1.0 / 48_000.0);
+            a.apply();
+            b.apply();
+        }
+        assert!((a.fuel + b.fuel - f0).abs() < 1e-12);
+        assert!((a.o2 + b.o2 - o0).abs() < 1e-12);
+        assert!(b.fuel > 0.0, "species advected");
+    }
+
+    #[test]
+    fn ambient_is_air() {
+        let v = Volume::new_ambient(1.0);
+        assert_eq!(v.fuel, 0.0);
+        assert!((v.o2 / v.mass - O2_MASS_FRAC_AIR).abs() < 1e-12);
     }
 
     #[test]

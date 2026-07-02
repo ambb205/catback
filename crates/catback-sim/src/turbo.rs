@@ -164,10 +164,10 @@ impl Turbo {
         if p_up > p_dn {
             let t_up = collector.temperature();
             let mdot = gas::orifice_mass_flow(p_up, t_up, p_dn, self.turbine_area, CD);
-            let (dm, h, fresh) = collector.withdraw(mdot * dt);
+            let (dm, h, mix) = collector.withdraw(mdot * dt);
             let pr = (p_dn / p_up).clamp(1e-3, 1.0);
             let w_per_kg = self.eff_t * CP * t_up * (1.0 - pr.powf((GAMMA - 1.0) / GAMMA));
-            self.outlet.deposit(dm, (h - w_per_kg).max(0.1 * h), fresh);
+            self.outlet.deposit(dm, (h - w_per_kg).max(0.1 * h), mix);
             self.w_turbine = w_per_kg * dm / dt;
         } else {
             // Brief reverse puff (wave reflection); no work either way.
@@ -221,13 +221,13 @@ impl Turbo {
         let mut w_c = 0.0;
         if self.compressor_flow > 0.0 {
             // Forward: pump ambient air in, heated by compression work.
-            let (dm, h, fresh) = ambient.withdraw(self.compressor_flow * dt);
-            charge.deposit(dm, h + ideal_w / self.eff_c, fresh);
+            let (dm, h, mix) = ambient.withdraw(self.compressor_flow * dt);
+            charge.deposit(dm, h + ideal_w / self.eff_c, mix);
             w_c = self.compressor_flow * ideal_w / self.eff_c;
         } else if self.compressor_flow < 0.0 {
             // Surge: the charge blows back out through the compressor.
-            let (dm, h, fresh) = charge.withdraw(-self.compressor_flow * dt);
-            ambient.deposit(dm, h, fresh);
+            let (dm, h, mix) = charge.withdraw(-self.compressor_flow * dt);
+            ambient.deposit(dm, h, mix);
         }
 
         // BOV: spring valve on (charge − plenum) differential. Gas-path-wise

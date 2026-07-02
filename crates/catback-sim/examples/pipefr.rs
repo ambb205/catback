@@ -13,7 +13,7 @@ const DT: f64 = 1.0 / 48_000.0;
 const N: usize = 1 << 15; // 0.68 s — long enough for the tail to die
 
 fn measure(label: &str, length: f64, diameter: f64) {
-    let mut pipe = Pipe::new(length, diameter, 0.0).unwrap();
+    let mut pipe = Pipe::new(length, diameter, 0.0, catback_sim::gas::ofr_stoich(14.7)).unwrap();
     let mut inlet = Volume::new_ambient(1.0);
     let mut outlet = Volume::new_ambient(1.0);
     // +20 kPa impulse in the inlet cell.

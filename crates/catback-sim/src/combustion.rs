@@ -13,8 +13,11 @@ pub struct Combustion {
     /// Cycle angle of the spark (rad); 0 = firing TDC, so this is `CYCLE - advance`.
     spark: f64,
     burn_dur: f64,
-    /// Heat released per kg of fresh charge, J/kg (already includes efficiency).
-    q_per_kg: f64,
+    /// Heat released per kg of *fuel*, J/kg (already includes efficiency).
+    q_fuel: f64,
+    /// Config air:fuel mass ratio and its stoichiometric O2 demand.
+    afr: f64,
+    ofr: f64,
     rev_limit: f64,
     burns: Vec<Option<Burn>>,
     /// xorshift64* state; fixed seed keeps runs reproducible.
@@ -22,7 +25,7 @@ pub struct Combustion {
 }
 
 struct Burn {
-    fresh_at_spark: f64,
+    fuel_at_spark: f64,
     x_prev: f64,
     /// Per-burn energy multiplier (cycle-to-cycle variability).
     q_mult: f64,
@@ -44,15 +47,13 @@ impl Combustion {
         Self {
             spark: wrap(CYCLE - ign.timing_deg_btdc.to_radians(), CYCLE),
             burn_dur: ign.burn_duration_deg.to_radians(),
-            q_per_kg: fuel.lhv_mj_per_kg * 1e6 / (1.0 + fuel.afr) * fuel.combustion_efficiency,
+            q_fuel: fuel.lhv_mj_per_kg * 1e6 * fuel.combustion_efficiency,
+            afr: fuel.afr,
+            ofr: crate::gas::ofr_stoich(fuel.afr),
             rev_limit: ign.rev_limit_rpm * TAU / 60.0,
             burns: (0..chambers).map(|_| None).collect(),
             rng: 0x9E37_79B9_7F4A_7C15,
         }
-    }
-
-    pub fn q_per_kg(&self) -> f64 {
-        self.q_per_kg
     }
 
     fn rand_unit(&mut self) -> f64 {
@@ -83,15 +84,18 @@ impl Combustion {
             // Fire if the spark angle was crossed during this step.
             let to_spark = wrap(self.spark - phi_prev, CYCLE);
             if to_spark <= dphi {
-                let fresh_frac = (chamber.fresh / chamber.mass).clamp(0.0, 1.0);
-                let dilution = (DILUTION_KNEE - fresh_frac).max(0.0);
-                if fresh_frac < MISFIRE_FRESH_FRAC && self.rand_unit() < MISFIRE_CHANCE {
+                // Combustible fraction: numerically what fresh/mass was under
+                // the single-scalar model, so the tuned constants carry over.
+                let charge_frac =
+                    (chamber.fuel * (1.0 + self.afr) / chamber.mass).clamp(0.0, 1.0);
+                let dilution = (DILUTION_KNEE - charge_frac).max(0.0);
+                if charge_frac < MISFIRE_FRESH_FRAC && self.rand_unit() < MISFIRE_CHANCE {
                     // Too dilute to light: the charge passes to the exhaust unburned.
                 } else {
                     let sigma = SIGMA_BASE + SIGMA_DILUTION * dilution;
                     let q_mult = (1.0 + sigma * self.gauss()).clamp(0.15, 1.2);
                     self.burns[i] = Some(Burn {
-                        fresh_at_spark: chamber.fresh,
+                        fuel_at_spark: chamber.fuel,
                         x_prev: 0.0,
                         q_mult,
                         dur: self.burn_dur * (1.0 + 1.2 * dilution),
@@ -106,8 +110,8 @@ impl Combustion {
                 return;
             }
             let x = wiebe(since / burn.dur);
-            let dm = (burn.fresh_at_spark * (x - burn.x_prev)).clamp(0.0, chamber.fresh);
-            chamber.burn_fresh(dm, self.q_per_kg * burn.q_mult);
+            let dm = (burn.fuel_at_spark * (x - burn.x_prev)).max(0.0);
+            chamber.react(dm, self.ofr, self.q_fuel * burn.q_mult);
             burn.x_prev = x;
         }
     }

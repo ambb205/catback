@@ -184,6 +184,11 @@ pub struct Engine {
     /// Idle air control valve opening, 0..1 (proportional on rpm sag, slewed).
     iac: f64,
     combustion: Combustion,
+    /// Config air:fuel mass ratio (live input — future mixture logic moves it).
+    afr: f64,
+    /// Stoichiometric O2:fuel ratio and per-kg-fuel heat, for afterburn.
+    ofr: f64,
+    q_fuel: f64,
 
     inertia: f64,
     fric_const: f64,
@@ -241,9 +246,11 @@ impl Engine {
         if let Some(missing) = assigned.iter().position(|a| !a) {
             return Err(format!("cylinder {missing} is not in any exhaust bank"));
         }
-        // Same per-kg heat release as in-cylinder combustion, reused for afterburn.
-        let q_charge =
-            cfg.fuel.lhv_mj_per_kg * 1e6 / (1.0 + cfg.fuel.afr) * cfg.fuel.combustion_efficiency;
+        // Same per-kg-of-fuel heat release as in-cylinder combustion, reused
+        // for exhaust afterburn (ADR-0013).
+        let afr = cfg.fuel.afr;
+        let ofr = gas::ofr_stoich(afr);
+        let q_fuel = cfg.fuel.lhv_mj_per_kg * 1e6 * cfg.fuel.combustion_efficiency;
         let banks = cfg
             .exhaust
             .banks
@@ -259,13 +266,19 @@ impl Engine {
                                 gas::Pipe::new(
                                     b.primary.length_m,
                                     b.primary.diameter_mm / 1000.0,
-                                    q_charge,
+                                    q_fuel,
+                                    ofr,
                                 )?,
                             ))
                         })
                         .collect::<Result<Vec<_>, String>>()?,
                     collector: Volume::new_ambient(b.collector_volume_l / 1000.0),
-                    pipe: gas::Pipe::new(b.pipe.length_m, b.pipe.diameter_mm / 1000.0, q_charge)?,
+                    pipe: gas::Pipe::new(
+                        b.pipe.length_m,
+                        b.pipe.diameter_mm / 1000.0,
+                        q_fuel,
+                        ofr,
+                    )?,
                     muffler: b
                         .muffler
                         .as_ref()
@@ -278,7 +291,8 @@ impl Engine {
                                 gas::Pipe::new(
                                     m.tailpipe.length_m,
                                     m.tailpipe.diameter_mm / 1000.0,
-                                    q_charge,
+                                    q_fuel,
+                                    ofr,
                                 )?,
                             ))
                         })
@@ -295,6 +309,7 @@ impl Engine {
                     cfg.intake.runner.length_m,
                     cfg.intake.runner.diameter_mm / 1000.0,
                     0.0,
+                    ofr,
                 )
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -344,6 +359,9 @@ impl Engine {
             idle_rpm_target: cfg.intake.idle_rpm_target,
             iac: 0.0,
             combustion: Combustion::new(&cfg.ignition, &cfg.fuel, n),
+            afr,
+            ofr,
+            q_fuel,
             inertia: cfg.crank.inertia_kgm2,
             fric_const: cfg.crank.friction_constant_nm,
             fric_visc: cfg.crank.friction_viscous_nms,
@@ -419,7 +437,11 @@ impl Engine {
         // motivated DFCO is bounded now by the afterburn rate/temperature
         // caps and the misfire model.
         self.ambient = Volume::new_ambient(1000.0);
-        self.ambient.fresh = self.ambient.mass;
+        // Premix fiat (until port injection lands): all ambient air carries a
+        // stoichiometric fuel fraction.
+        let fuel_frac = 1.0 / (1.0 + self.afr);
+        self.ambient.fuel = self.ambient.mass * fuel_frac;
+        self.ambient.o2 = self.ambient.mass * (1.0 - fuel_frac) * gas::O2_MASS_FRAC_AIR;
 
         let theta_prev = self.theta;
 
@@ -495,7 +517,7 @@ impl Engine {
                 }
                 primary.step(None, Some(&mut bank.collector), dt);
             }
-            gas::afterburn(&mut bank.collector, self.combustion.q_per_kg(), dt);
+            gas::afterburn(&mut bank.collector, self.ofr, self.q_fuel, dt);
             // Turbine + wastegate between collector and pipe (ADR-0011); the
             // pipe then draws from the turbine outlet instead of the
             // collector — the pulse-energy extraction IS the muffled note.
@@ -509,7 +531,7 @@ impl Engine {
             match &mut bank.muffler {
                 Some((chamber, tailpipe)) => {
                     bank.pipe.step(Some(pipe_src), Some(chamber), dt);
-                    gas::afterburn(chamber, self.combustion.q_per_kg(), dt);
+                    gas::afterburn(chamber, self.ofr, self.q_fuel, dt);
                     tail_flow += tailpipe.step(Some(chamber), Some(&mut self.ambient), dt);
                 }
                 None => {
