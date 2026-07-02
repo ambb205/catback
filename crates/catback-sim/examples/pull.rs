@@ -1,0 +1,369 @@
+//! Drive acceptance harness for the Showcase Car (ADR-0008/0009): launch and
+//! pull through the gears at WOT, then exercise the two signature clutch
+//! scenarios — stall on a dumped clutch, and the money shift.
+//!
+//! Reports 0-60 mph / 0-100 km/h, quarter-mile time + trap speed, and the
+//! rpm drop across every shift; writes pull.wav (full wet chain) of the pull.
+//! Judge against the E46 M3's published figures printed at the end.
+//!
+//! Usage: cargo run --release -p catback-sim --example pull [-- cars/e46_m3.ron]
+
+use catback_audio::{AudioParams, ExhaustChain};
+use catback_sim::{CarConfig, Engine, EngineConfig, GearRequest, Powertrain, DT, SIM_RATE};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const MPH60: f64 = 26.8224; // m/s
+const KMH100: f64 = 100.0 / 3.6;
+const QUARTER_M: f64 = 402.336;
+const SHIFT_RPM: f64 = 7800.0;
+const CLUTCH_OPEN_RATE: f64 = 12.0; // pedal travel per second
+const CLUTCH_CLOSE_RATE: f64 = 6.0;
+const LAUNCH_ENGAGE_RATE: f64 = 1.4;
+
+fn main() {
+    let car_path = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cars/e46_m3.ron"));
+    let car_cfg =
+        CarConfig::load(&car_path).unwrap_or_else(|e| panic!("{}: {e}", car_path.display()));
+    let root = car_path
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let engine_path = if Path::new(&car_cfg.engine).is_file() {
+        PathBuf::from(&car_cfg.engine)
+    } else {
+        root.join(&car_cfg.engine)
+    };
+    let eng_cfg = EngineConfig::load(&engine_path)
+        .unwrap_or_else(|e| panic!("{}: {e}", engine_path.display()));
+    println!("=== PULL: {} // {} ===", car_cfg.name, eng_cfg.name);
+
+    let params = AudioParams {
+        volume: eng_cfg.audio.volume as f32,
+        convolution: eng_cfg.audio.convolution as f32,
+        lf_noise: eng_cfg.audio.lf_noise as f32,
+        hf_noise: eng_cfg.audio.hf_noise as f32,
+        brightness: eng_cfg.audio.brightness as f32,
+    };
+    let ir = eng_cfg.audio.impulse_response.as_ref().and_then(|rel| {
+        let ir_path = if Path::new(rel).is_file() {
+            PathBuf::from(rel)
+        } else {
+            root.join(rel)
+        };
+        catback_audio::load_ir_wav(&ir_path, SIM_RATE).ok()
+    });
+
+    // ---- scenario 1: the pull ----
+    let mut pt = build(&eng_cfg, &car_cfg);
+    catch_and_idle(&mut pt);
+    let mut chain = ExhaustChain::new(SIM_RATE, params, ir.as_deref());
+    let mut wav: Vec<f32> = Vec::new();
+
+    #[derive(PartialEq)]
+    enum Phase {
+        PreRev(f64),
+        Launching,
+        Driving,
+        ShiftOpen,
+        ShiftClose,
+    }
+    let mut phase = Phase::PreRev(1.0);
+    pt.car_mut().unwrap().request_gear(GearRequest::Select(1));
+    let mut t = 0.0f64;
+    let mut t_launch = f64::NAN;
+    let (mut t_60, mut t_100, mut t_quarter, mut trap_kmh) = (f64::NAN, f64::NAN, f64::NAN, 0.0);
+    let mut shifts: Vec<(u8, f64, f64)> = Vec::new(); // (from gear, rpm at open, rpm at relock)
+    let mut rpm_max_pull = 0.0f64;
+    let wall = std::time::Instant::now();
+
+    while t < 30.0 {
+        let rpm = pt.engine.rpm();
+        let gear = pt.car().unwrap().view().gear.unwrap_or(0);
+        match phase {
+            Phase::PreRev(ref mut left) => {
+                // Hold ~4500 rpm against the open clutch, then go.
+                pt.engine.inputs.throttle = if rpm < 4500.0 { 0.55 } else { 0.10 };
+                *left -= DT;
+                if *left <= 0.0 {
+                    phase = Phase::Launching;
+                    t_launch = t;
+                }
+            }
+            Phase::Launching => {
+                pt.engine.inputs.throttle = 1.0;
+                let c = pt.car_mut().unwrap();
+                c.inputs.clutch = (c.inputs.clutch + LAUNCH_ENGAGE_RATE * DT).min(1.0);
+                if c.inputs.clutch >= 1.0 {
+                    phase = Phase::Driving;
+                }
+            }
+            Phase::Driving => {
+                pt.engine.inputs.throttle = 1.0;
+                if rpm >= SHIFT_RPM && gear >= 1 && (gear as usize) < 6 {
+                    shifts.push((gear, rpm, f64::NAN));
+                    phase = Phase::ShiftOpen;
+                }
+            }
+            Phase::ShiftOpen => {
+                pt.engine.inputs.throttle = 0.0;
+                let c = pt.car_mut().unwrap();
+                c.inputs.clutch = (c.inputs.clutch - CLUTCH_OPEN_RATE * DT).max(0.0);
+                if c.inputs.clutch <= 0.05 {
+                    c.request_gear(GearRequest::Up);
+                    phase = Phase::ShiftClose;
+                }
+            }
+            Phase::ShiftClose => {
+                let c = pt.car_mut().unwrap();
+                c.inputs.clutch = (c.inputs.clutch + CLUTCH_CLOSE_RATE * DT).min(1.0);
+                if c.inputs.clutch >= 1.0 {
+                    pt.engine.inputs.throttle = 1.0;
+                    if let Some(s) = shifts.last_mut() {
+                        s.2 = pt.engine.rpm();
+                    }
+                    phase = Phase::Driving;
+                }
+            }
+        }
+
+        let flow = pt.step(DT) as f32;
+        wav.push(chain.process(flow));
+        t += DT;
+
+        let view = pt.car().unwrap().view();
+        let v = view.speed_kmh / 3.6;
+        if !t_launch.is_nan() {
+            let te = t - t_launch;
+            rpm_max_pull = rpm_max_pull.max(pt.engine.rpm());
+            if t_60.is_nan() && v >= MPH60 {
+                t_60 = te;
+            }
+            if t_100.is_nan() && v >= KMH100 {
+                t_100 = te;
+            }
+            if t_quarter.is_nan() && view.distance_m >= QUARTER_M {
+                t_quarter = te;
+                trap_kmh = view.speed_kmh;
+            }
+        }
+        if !t_quarter.is_nan() && t - t_launch > t_quarter + 1.5 {
+            break;
+        }
+    }
+    let rt = wall.elapsed().as_secs_f64() / t;
+
+    println!("\n--- pull results (launch at t={t_launch:.2}s) ---");
+    println!("  0-60 mph : {t_60:6.2} s   (E46 M3 ~4.9-5.2; rigid tires = no traction limit)");
+    println!("  0-100 kmh: {t_100:6.2} s");
+    println!("  1/4 mile : {t_quarter:6.2} s @ {trap_kmh:5.1} km/h   (E46 M3 ~13.5 s @ ~171 km/h)");
+    println!("  peak rpm in pull: {rpm_max_pull:.0}");
+    println!("  shifts (gear: rpm at lift -> rpm when locked / expected from ratios):");
+    let ratios = &car_cfg.gearbox.ratios;
+    for (g, up, down) in &shifts {
+        let expect = up * ratios[*g as usize] / ratios[*g as usize - 1];
+        println!(
+            "    {} -> {}: {up:5.0} -> {down:5.0}  (ratio predicts {expect:5.0})",
+            g,
+            g + 1
+        );
+    }
+    println!("  compute RT/DT = {rt:.2}");
+    write_wav_mono16(Path::new("pull.wav"), &wav, SIM_RATE);
+    println!("  wrote pull.wav ({:.1}s)", wav.len() as f64 * DT);
+
+    // The real car crosses the quarter in 4th: three shifts.
+    let pull_ok = !t_100.is_nan() && !t_quarter.is_nan() && shifts.len() >= 3;
+    assert!(pull_ok, "pull did not complete: check launch/shift logic");
+
+    // ---- scenario 2a: clutch dump at idle, brake held -> stall ----
+    // The brake pins the car, the locked driveline pins the crank: rpm must die.
+    let mut pt = build(&eng_cfg, &car_cfg);
+    catch_and_idle(&mut pt);
+    pt.car_mut().unwrap().request_gear(GearRequest::Select(1));
+    pt.car_mut().unwrap().inputs.brake = 1.0;
+    run(&mut pt, 0.2);
+    dump_clutch(&mut pt);
+    let (rpm_avg, rpm_min, _) = observe(&mut pt, 1.5);
+    println!("\n--- clutch dump at idle, brake held: avg rpm {rpm_avg:.0}, min {rpm_min:.0} ---");
+    println!(
+        "  {}",
+        if rpm_avg < 250.0 {
+            "PASS: engine stalls against the brake"
+        } else {
+            "FAIL: engine survived a braked dump"
+        }
+    );
+
+    // ---- scenario 2b: free clutch dump at idle (informational) ----
+    // The merge yanks the crank down hard; whether it *dies* there is a
+    // low-rpm combustion-stability question the engine model doesn't have
+    // yet, so today it lugs back up and crawls. Report, don't assert.
+    let mut pt = build(&eng_cfg, &car_cfg);
+    catch_and_idle(&mut pt);
+    pt.car_mut().unwrap().request_gear(GearRequest::Select(1));
+    run(&mut pt, 0.2);
+    dump_clutch(&mut pt);
+    let (rpm_avg, rpm_min, vmax) = observe(&mut pt, 1.5);
+    println!("\n--- free clutch dump at idle: min rpm {rpm_min:.0}, avg {rpm_avg:.0}, car at {vmax:.1} km/h ---");
+    println!(
+        "  {}",
+        if rpm_min < 500.0 {
+            "lug confirmed (merge dragged the crank down); stall awaits low-rpm combustion instability"
+        } else {
+            "SUSPECT: the dump barely moved the crank — check clutch capacity"
+        }
+    );
+
+    // ---- scenario 3: money shift (3rd near redline, grab 2nd) ----
+    let mut pt = build(&eng_cfg, &car_cfg);
+    catch_and_idle(&mut pt);
+    launch_to(&mut pt, 3, 7300.0);
+    let rpm_before = pt.engine.rpm();
+    let kmh = pt.car().unwrap().view().speed_kmh;
+    // Clutch out, grab 2nd, dump it.
+    while pt.car().unwrap().view().clutch > 0.05 {
+        pt.engine.inputs.throttle = 0.0;
+        pt.car_mut().unwrap().inputs.clutch =
+            (pt.car().unwrap().view().clutch - CLUTCH_OPEN_RATE * DT).max(0.0);
+        pt.step(DT);
+    }
+    pt.car_mut().unwrap().request_gear(GearRequest::Select(2));
+    run(&mut pt, 0.05);
+    let mut rpm_peak = 0.0f64;
+    for _ in 0..(1.0 / DT) as usize {
+        let c = pt.car_mut().unwrap();
+        c.inputs.clutch = (c.inputs.clutch + 20.0 * DT).min(1.0);
+        pt.step(DT);
+        rpm_peak = rpm_peak.max(pt.engine.rpm());
+    }
+    let limit = eng_cfg.ignition.rev_limit_rpm;
+    println!(
+        "\n--- money shift: 3rd at {rpm_before:.0} rpm / {kmh:.0} km/h -> 2nd dumped: peak {rpm_peak:.0} rpm (limiter {limit:.0}) ---"
+    );
+    println!(
+        "  {}",
+        if rpm_peak > limit + 500.0 {
+            "PASS: wheels drove the crank past the limiter"
+        } else {
+            "FAIL: no over-rev"
+        }
+    );
+}
+
+fn build(eng_cfg: &EngineConfig, car_cfg: &CarConfig) -> Powertrain {
+    let engine = Engine::from_config(eng_cfg).expect("build engine");
+    Powertrain::with_car(engine, car_cfg).expect("build car")
+}
+
+/// Crank, catch, settle to idle in neutral with the clutch open.
+fn catch_and_idle(pt: &mut Powertrain) {
+    let mut caught = false;
+    let mut t = 0.0;
+    while t < 4.0 {
+        pt.engine.inputs.ignition = t >= 0.2;
+        if !caught && pt.engine.rpm() > 1000.0 {
+            caught = true;
+        }
+        pt.engine.inputs.starter = t >= 0.2 && !caught;
+        pt.step(DT);
+        t += DT;
+    }
+    assert!(caught, "engine never caught");
+}
+
+fn run(pt: &mut Powertrain, secs: f64) {
+    for _ in 0..(secs / DT) as usize {
+        pt.step(DT);
+    }
+}
+
+/// Near-instant engagement, no throttle.
+fn dump_clutch(pt: &mut Powertrain) {
+    for _ in 0..(0.05 / DT) as usize {
+        let c = pt.car_mut().unwrap();
+        c.inputs.clutch = (c.inputs.clutch + 20.0 * DT).min(1.0);
+        pt.step(DT);
+    }
+}
+
+/// (avg rpm, min rpm, max km/h) over `secs`.
+fn observe(pt: &mut Powertrain, secs: f64) -> (f64, f64, f64) {
+    let (mut acc, mut min, mut vmax) = (0.0, f64::MAX, 0.0f64);
+    let n = (secs / DT) as usize;
+    for _ in 0..n {
+        pt.step(DT);
+        let rpm = pt.engine.rpm();
+        acc += rpm;
+        min = min.min(rpm);
+        vmax = vmax.max(pt.car().unwrap().view().speed_kmh);
+    }
+    (acc / n as f64, min, vmax)
+}
+
+/// Scripted launch + upshifts until `gear` is engaged and rpm reaches `rpm_target`.
+fn launch_to(pt: &mut Powertrain, gear: u8, rpm_target: f64) {
+    pt.car_mut().unwrap().request_gear(GearRequest::Select(1));
+    run(pt, 0.2);
+    // Slip it out at part throttle, then drive.
+    loop {
+        let rpm = pt.engine.rpm();
+        let view = pt.car().unwrap().view();
+        let g = view.gear.unwrap_or(0);
+        if g >= gear && rpm >= rpm_target {
+            return;
+        }
+        if view.clutch < 1.0 {
+            pt.engine.inputs.throttle = if rpm < 4000.0 { 0.8 } else { 0.3 };
+            let c = pt.car_mut().unwrap();
+            c.inputs.clutch = (c.inputs.clutch + LAUNCH_ENGAGE_RATE * DT).min(1.0);
+        } else if rpm >= SHIFT_RPM && g < gear {
+            // Quick scripted shift.
+            while pt.car().unwrap().view().clutch > 0.05 {
+                pt.engine.inputs.throttle = 0.0;
+                pt.car_mut().unwrap().inputs.clutch =
+                    (pt.car().unwrap().view().clutch - CLUTCH_OPEN_RATE * DT).max(0.0);
+                pt.step(DT);
+            }
+            pt.car_mut().unwrap().request_gear(GearRequest::Up);
+            run(pt, 0.05);
+            while pt.car().unwrap().view().clutch < 1.0 {
+                let c = pt.car_mut().unwrap();
+                c.inputs.clutch = (c.inputs.clutch + CLUTCH_CLOSE_RATE * DT).min(1.0);
+                pt.step(DT);
+            }
+            continue;
+        } else {
+            pt.engine.inputs.throttle = 1.0;
+        }
+        pt.step(DT);
+    }
+}
+
+fn write_wav_mono16(path: &Path, samples: &[f32], rate: u32) {
+    let mut f = std::fs::File::create(path).expect("create wav");
+    let data_len = (samples.len() * 2) as u32;
+    let mut h = Vec::with_capacity(44);
+    h.extend(b"RIFF");
+    h.extend((36 + data_len).to_le_bytes());
+    h.extend(b"WAVEfmt ");
+    h.extend(16u32.to_le_bytes());
+    h.extend(1u16.to_le_bytes());
+    h.extend(1u16.to_le_bytes());
+    h.extend(rate.to_le_bytes());
+    h.extend((rate * 2).to_le_bytes());
+    h.extend(2u16.to_le_bytes());
+    h.extend(16u16.to_le_bytes());
+    h.extend(b"data");
+    h.extend(data_len.to_le_bytes());
+    f.write_all(&h).unwrap();
+    let pcm: Vec<u8> = samples
+        .iter()
+        .flat_map(|s| (((s.clamp(-1.0, 1.0)) * 32767.0) as i16).to_le_bytes())
+        .collect();
+    f.write_all(&pcm).unwrap();
+}

@@ -1,0 +1,376 @@
+//! The Powertrain: the engine plus everything it spins, integrated as one
+//! rotational system. This solver owns every rotational DOF — including the
+//! crank; the engine only evaluates its shaft torque (ADR-0007). The engine
+//! mounts in exactly one Rig at a time: the Dyno Brake, or a Car with a
+//! stick-slip clutch and a compliant driveline (ADR-0008).
+
+use crate::config::CarConfig;
+use crate::engine::Engine;
+use crate::mechanism::CYCLE;
+use crate::wrap;
+use std::f64::consts::TAU;
+
+const AIR_DENSITY: f64 = 1.225;
+const G: f64 = 9.81;
+/// Slip speed (rad/s) below which a torque-feasible clutch relocks.
+const LOCK_SLIP: f64 = 0.5;
+/// How long a gear request waits at the clutch gate before expiring (s).
+/// Forgiving on a keyboard: tap the gear, then get the clutch down.
+const SHIFT_PENDING_S: f64 = 0.3;
+/// Driveline wind-up relaxation time constant in neutral (s).
+const NEUTRAL_RELAX: f64 = 0.02;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GearRequest {
+    Up,
+    Down,
+    /// 1-based gear number.
+    Select(u8),
+    Neutral,
+}
+
+/// Driver controls owned by the Car rig. These are *positions*, not keys —
+/// slewing binary keys into pedal travel (and any Assist) happens upstream;
+/// the physics never knows how the pedals moved (virtual-foot rule).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DriveInputs {
+    /// Clutch engagement 0..1 (0 = pedal down / open, 1 = fully engaged).
+    pub clutch: f64,
+    /// Brake pedal 0..1.
+    pub brake: f64,
+}
+
+/// Per-frame drive readout for gauges and harnesses.
+#[derive(Clone, Debug, Default)]
+pub struct DriveView {
+    pub speed_kmh: f64,
+    /// 1-based gear; `None` = neutral.
+    pub gear: Option<u8>,
+    pub clutch: f64,
+    pub brake: f64,
+    pub clutch_slipping: bool,
+    pub distance_m: f64,
+    /// Gearbox input shaft speed — what the synchro matched, what the clutch grabs.
+    pub shaft_rpm: f64,
+}
+
+/// A vehicle around the engine: gearbox-input inertia behind a stick-slip
+/// clutch, a lumped torsional spring-damper to the car's reflected mass, and
+/// rigid tires (wheel speed ≡ road speed / radius — no wheelspin in v1).
+pub struct Car {
+    pub name: String,
+    mass: f64,
+    wheel_r: f64,
+    cda: f64,
+    crr: f64,
+    brake_force: f64,
+    ratios: Vec<f64>,
+    final_drive: f64,
+    input_inertia: f64,
+    clutch_capacity: f64,
+    engage_gate: f64,
+    k_drive: f64,
+    c_drive: f64,
+
+    pub inputs: DriveInputs,
+    /// Index into `ratios`; `None` = neutral.
+    gear: Option<usize>,
+    /// Gearbox input shaft speed, rad/s.
+    omega_shaft: f64,
+    /// Driveline spring wind-up at the wheel, rad.
+    twist: f64,
+    /// Road speed, m/s.
+    v: f64,
+    distance: f64,
+    locked: bool,
+    pending: Option<(GearRequest, f64)>,
+    slipping_vis: bool,
+}
+
+impl Car {
+    pub fn from_config(cfg: &CarConfig) -> Result<Self, String> {
+        if cfg.gearbox.ratios.is_empty() {
+            return Err("gearbox needs at least one ratio".into());
+        }
+        for (i, &r) in cfg.gearbox.ratios.iter().enumerate() {
+            if r <= 0.0 {
+                return Err(format!("gear {} ratio must be positive", i + 1));
+            }
+        }
+        for (what, v) in [
+            ("mass_kg", cfg.mass_kg),
+            ("wheel_radius_m", cfg.wheel_radius_m),
+            ("final_drive", cfg.gearbox.final_drive),
+            ("input_inertia_kgm2", cfg.gearbox.input_inertia_kgm2),
+            ("clutch capacity_nm", cfg.clutch.capacity_nm),
+            ("driveline stiffness", cfg.driveline.stiffness_nm_per_rad),
+        ] {
+            if v <= 0.0 {
+                return Err(format!("{what} must be positive"));
+            }
+        }
+        Ok(Self {
+            name: cfg.name.clone(),
+            mass: cfg.mass_kg,
+            wheel_r: cfg.wheel_radius_m,
+            cda: cfg.drag_cda_m2,
+            crr: cfg.rolling_coeff,
+            brake_force: cfg.brake_force_n,
+            ratios: cfg.gearbox.ratios.clone(),
+            final_drive: cfg.gearbox.final_drive,
+            input_inertia: cfg.gearbox.input_inertia_kgm2,
+            clutch_capacity: cfg.clutch.capacity_nm,
+            engage_gate: cfg.clutch.engage_gate,
+            k_drive: cfg.driveline.stiffness_nm_per_rad,
+            c_drive: cfg.driveline.damping_nms_per_rad,
+            inputs: DriveInputs::default(),
+            gear: None,
+            omega_shaft: 0.0,
+            twist: 0.0,
+            v: 0.0,
+            distance: 0.0,
+            locked: false,
+            pending: None,
+            slipping_vis: false,
+        })
+    }
+
+    /// Preserve motion and driver inputs across a hot reload of the car config.
+    pub fn carry_from(&mut self, old: &Car) {
+        self.inputs = old.inputs;
+        self.gear = old.gear.map(|g| g.min(self.ratios.len() - 1));
+        self.omega_shaft = old.omega_shaft;
+        self.twist = old.twist;
+        self.v = old.v;
+        self.distance = old.distance;
+        self.locked = old.locked;
+    }
+
+    pub fn request_gear(&mut self, req: GearRequest) {
+        self.pending = Some((req, SHIFT_PENDING_S));
+    }
+
+    /// Car back to rest at the start line; the engine is untouched.
+    pub fn reset(&mut self) {
+        self.v = 0.0;
+        self.distance = 0.0;
+        self.twist = 0.0;
+        self.omega_shaft = 0.0;
+        self.gear = None;
+        self.locked = false;
+        self.pending = None;
+    }
+
+    pub fn view(&self) -> DriveView {
+        DriveView {
+            speed_kmh: self.v * 3.6,
+            gear: self.gear.map(|g| (g + 1) as u8),
+            clutch: self.inputs.clutch,
+            brake: self.inputs.brake,
+            clutch_slipping: self.slipping_vis,
+            distance_m: self.distance,
+            shaft_rpm: self.omega_shaft * 60.0 / TAU,
+        }
+    }
+
+    /// Clutch-gated engagement (no synchro model): the input shaft snaps to
+    /// road speed through the new ratio — including a money-shift mismatch;
+    /// what that does to the crank is the clutch's problem on release.
+    fn engage(&mut self, req: GearRequest) {
+        let top = self.ratios.len();
+        let new = match req {
+            GearRequest::Neutral => None,
+            GearRequest::Up => Some(self.gear.map_or(0, |g| (g + 1).min(top - 1))),
+            GearRequest::Down => Some(self.gear.map_or(0, |g| g.saturating_sub(1))),
+            GearRequest::Select(n) => {
+                if (1..=top as u8).contains(&n) {
+                    Some(n as usize - 1)
+                } else {
+                    return;
+                }
+            }
+        };
+        if new == self.gear {
+            return;
+        }
+        self.gear = new;
+        self.twist = 0.0;
+        self.locked = false;
+        if let Some(g) = new {
+            self.omega_shaft = self.ratios[g] * self.final_drive * self.v / self.wheel_r;
+        }
+    }
+
+    fn step(&mut self, engine: &mut Engine, dt: f64) -> f64 {
+        let (t_shaft, flow) = engine.step_gas(dt);
+        let (theta, omega_e) = engine.crank();
+        self.inputs.clutch = self.inputs.clutch.clamp(0.0, 1.0);
+        self.inputs.brake = self.inputs.brake.clamp(0.0, 1.0);
+
+        if let Some((req, ttl)) = self.pending {
+            if self.inputs.clutch < self.engage_gate {
+                self.engage(req);
+                self.pending = None;
+            } else {
+                let ttl = ttl - dt;
+                self.pending = (ttl > 0.0).then_some((req, ttl));
+            }
+        }
+
+        let ratio = self.gear.map(|g| self.ratios[g] * self.final_drive);
+        let omega_wheel = self.v / self.wheel_r;
+
+        // Driveline spring-damper (ADR-0008), torque at the wheel plus its
+        // reaction on the gearbox input shaft.
+        let (t_spring, t_reaction) = match ratio {
+            Some(r) => {
+                let ts =
+                    self.k_drive * self.twist + self.c_drive * (self.omega_shaft / r - omega_wheel);
+                (ts, ts / r)
+            }
+            None => (0.0, 0.0),
+        };
+
+        // Stick-slip clutch. Locked, crank and input shaft are one body and
+        // we check the torque the interface must carry; slipping, kinetic
+        // friction at capacity drags the two sides together.
+        let cap = self.clutch_capacity * self.inputs.clutch;
+        let ie = engine.inertia();
+        let ig = self.input_inertia;
+        let a_locked = (t_shaft - t_reaction) / (ie + ig);
+        let t_required = ig * a_locked + t_reaction;
+        let mut omega_e_new;
+        let mut omega_g_new;
+        if self.locked && t_required.abs() <= cap {
+            omega_e_new = omega_e + a_locked * dt;
+            omega_g_new = omega_e_new;
+            self.slipping_vis = false;
+        } else {
+            self.locked = false;
+            let slip = omega_e - self.omega_shaft;
+            // tanh softens the kinetic-friction sign near zero slip; at
+            // breakaway (slip exactly 0) the direction is the static demand's.
+            let dir = if slip.abs() < 1e-3 {
+                t_required.signum()
+            } else {
+                (slip * 4.0).tanh()
+            };
+            let t_clutch = cap * dir;
+            omega_e_new = omega_e + (t_shaft - t_clutch) / ie * dt;
+            omega_g_new = self.omega_shaft + (t_clutch - t_reaction) / ig * dt;
+            self.slipping_vis = cap > 0.0;
+            let slip_new = omega_e_new - omega_g_new;
+            if cap > 0.0
+                && (slip_new * slip <= 0.0 || slip_new.abs() < LOCK_SLIP)
+                && t_required.abs() <= cap
+            {
+                // Momentum-conserving merge; the residual slip is tiny.
+                let w = (ie * omega_e_new + ig * omega_g_new) / (ie + ig);
+                omega_e_new = w;
+                omega_g_new = w;
+                self.locked = true;
+                self.slipping_vis = false;
+            }
+        }
+        self.omega_shaft = omega_g_new;
+        engine.set_crank(wrap(theta + omega_e_new * dt, CYCLE), omega_e_new);
+        self.step_vehicle(t_spring, ratio, dt);
+        flow
+    }
+
+    fn step_vehicle(&mut self, t_spring: f64, ratio: Option<f64>, dt: f64) {
+        // Rigid tires: wheel force is spring torque over radius, straight
+        // into the car's mass. tanh signs let the car settle at rest.
+        let sgn_v = (self.v * 2.0).tanh();
+        let f_drag = 0.5 * AIR_DENSITY * self.cda * self.v * self.v.abs();
+        let f_roll = self.crr * self.mass * G * sgn_v;
+        let f_brake = self.brake_force * self.inputs.brake * sgn_v;
+        let f_traction = if ratio.is_some() {
+            t_spring / self.wheel_r
+        } else {
+            0.0
+        };
+        self.v += (f_traction - f_drag - f_roll - f_brake) / self.mass * dt;
+        self.distance += self.v * dt;
+
+        match ratio {
+            Some(r) => self.twist += (self.omega_shaft / r - self.v / self.wheel_r) * dt,
+            None => self.twist *= (-dt / NEUTRAL_RELAX).exp(),
+        }
+    }
+}
+
+/// What the crank is loaded by: the Dyno Brake, or a Car.
+pub enum Rig {
+    Dyno { brake_nm: f64 },
+    Car(Car),
+}
+
+/// Engine + Rig, stepped by the one rotational integrator (ADR-0007).
+pub struct Powertrain {
+    pub engine: Engine,
+    pub rig: Rig,
+}
+
+impl Powertrain {
+    pub fn dyno(engine: Engine) -> Self {
+        Self {
+            engine,
+            rig: Rig::Dyno { brake_nm: 0.0 },
+        }
+    }
+
+    pub fn with_car(engine: Engine, cfg: &CarConfig) -> Result<Self, String> {
+        Ok(Self {
+            engine,
+            rig: Rig::Car(Car::from_config(cfg)?),
+        })
+    }
+
+    /// Advance one step of `dt` seconds: gas network → shaft torque →
+    /// integrate every rotational DOF. Returns tailpipe mass flow (kg/s),
+    /// the raw audio source signal (ADR-0001).
+    pub fn step(&mut self, dt: f64) -> f64 {
+        match &mut self.rig {
+            Rig::Dyno { brake_nm } => {
+                let (t_shaft, flow) = self.engine.step_gas(dt);
+                let (theta, omega) = self.engine.crank();
+                // tanh gives the brake a smooth sign so the crank can settle at rest.
+                let t_net = t_shaft - brake_nm.max(0.0) * (omega * 2.0).tanh();
+                let omega = omega + t_net / self.engine.inertia() * dt;
+                let theta = wrap(theta + omega * dt, CYCLE);
+                self.engine.set_crank(theta, omega);
+                flow
+            }
+            Rig::Car(car) => car.step(&mut self.engine, dt),
+        }
+    }
+
+    /// Dyno brake setpoint; ignored in a Car rig.
+    pub fn set_dyno(&mut self, nm: f64) {
+        if let Rig::Dyno { brake_nm } = &mut self.rig {
+            *brake_nm = nm;
+        }
+    }
+
+    pub fn dyno_nm(&self) -> f64 {
+        match &self.rig {
+            Rig::Dyno { brake_nm } => *brake_nm,
+            Rig::Car(_) => 0.0,
+        }
+    }
+
+    pub fn car(&self) -> Option<&Car> {
+        match &self.rig {
+            Rig::Car(c) => Some(c),
+            Rig::Dyno { .. } => None,
+        }
+    }
+
+    pub fn car_mut(&mut self) -> Option<&mut Car> {
+        match &mut self.rig {
+            Rig::Car(c) => Some(c),
+            Rig::Dyno { .. } => None,
+        }
+    }
+}

@@ -1,4 +1,4 @@
-use catback_sim::{Engine, EngineConfig, DT, SIM_RATE};
+use catback_sim::{Engine, EngineConfig, Powertrain, DT, SIM_RATE};
 use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 
@@ -29,18 +29,18 @@ fn with_absorption(mut cfg: EngineConfig, absorption: f64) -> EngineConfig {
 }
 
 fn lift_off_flow_band_ratio(cfg: EngineConfig, lo_hz: f32, hi_hz: f32) -> f32 {
-    let mut engine = Engine::from_config(&cfg).expect("build engine");
+    let mut pt = Powertrain::dyno(Engine::from_config(&cfg).expect("build engine"));
     let mut flow = Vec::new();
     let mut caught = false;
     let mut t = 0.0;
     while t < 6.0 {
-        engine.inputs.ignition = t >= 0.5;
-        if !caught && engine.rpm() > 1000.0 {
+        pt.engine.inputs.ignition = t >= 0.5;
+        if !caught && pt.engine.rpm() > 1000.0 {
             caught = true;
         }
-        engine.inputs.starter = t >= 0.5 && !caught && t < 3.0;
-        engine.inputs.throttle = if (3.0..5.0).contains(&t) { 1.0 } else { 0.0 };
-        flow.push(engine.step(DT) as f32);
+        pt.engine.inputs.starter = t >= 0.5 && !caught && t < 3.0;
+        pt.engine.inputs.throttle = if (3.0..5.0).contains(&t) { 1.0 } else { 0.0 };
+        flow.push(pt.step(DT) as f32);
         t += DT;
     }
     assert!(caught, "engine should catch for the lift-off probe");

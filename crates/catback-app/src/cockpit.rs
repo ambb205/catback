@@ -1,7 +1,9 @@
 //! The cockpit: custom-painted retro gauges, LEDs and oscilloscope on egui.
 
+use crate::driver::AssistToggles;
 use crate::sim_thread::UiSnapshot;
 use catback_audio::AudioParams;
+use catback_sim::DriveView;
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Sense, Shape, Stroke, Ui, Vec2,
 };
@@ -22,6 +24,8 @@ pub struct Controls {
     pub dyno: f32,
     pub audio: AudioParams,
     pub audio_changed: bool,
+    pub assists: AssistToggles,
+    pub assists_changed: bool,
 }
 
 impl Default for Controls {
@@ -33,6 +37,8 @@ impl Default for Controls {
             dyno: 0.0,
             audio: AudioParams::default(),
             audio_changed: false,
+            assists: AssistToggles::default(),
+            assists_changed: false,
         }
     }
 }
@@ -65,9 +71,15 @@ pub fn draw(
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
+                        let driving = snap.drive.is_some();
+                        let (big, small) = if driving {
+                            (220.0, 150.0)
+                        } else {
+                            (240.0, 180.0)
+                        };
                         gauge(
                             ui,
-                            240.0,
+                            big,
                             "ENGINE SPEED",
                             "RPM",
                             snap.gauges.rpm,
@@ -75,9 +87,12 @@ pub fn draw(
                             rpm_max,
                             Some(rev_limit),
                         );
+                        if let Some(d) = &snap.drive {
+                            gauge(ui, big, "ROAD SPEED", "KM/H", d.speed_kmh, 0.0, 300.0, None);
+                        }
                         gauge(
                             ui,
-                            180.0,
+                            small,
                             "MANIFOLD PRESSURE",
                             "KPA",
                             snap.gauges.map_kpa,
@@ -87,7 +102,7 @@ pub fn draw(
                         );
                         gauge(
                             ui,
-                            180.0,
+                            small,
                             "TORQUE",
                             "NM",
                             snap.gauges.torque_nm,
@@ -406,6 +421,10 @@ fn header(ui: &mut Ui, snap: &UiSnapshot, status: &str) {
     ui.horizontal(|ui| {
         ui.label(mono("CATBACK // ENGINE SIMULATOR", 18.0, TEXT));
         ui.add_space(18.0);
+        if !snap.car_name.is_empty() {
+            ui.label(mono(&snap.car_name, 14.0, ACCENT));
+            ui.label(mono("//", 12.0, DIM));
+        }
         ui.label(mono(&snap.engine_name, 14.0, CYAN));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(mono(status, 12.0, DIM));
@@ -418,19 +437,95 @@ fn header(ui: &mut Ui, snap: &UiSnapshot, status: &str) {
 }
 
 fn side_panel(ui: &mut Ui, snap: &UiSnapshot, controls: &mut Controls) {
-    ui.vertical(|ui| {
-        led(ui, snap.gauges.ignition, "IGNITION");
-        led(ui, snap.gauges.starter, "STARTER");
-        ui.add_space(10.0);
-        bar(ui, "THROTTLE", snap.gauges.throttle as f32, CYAN);
-        bar(ui, "DYNO LOAD", controls.dyno / 60.0, ACCENT);
-        ui.add_space(6.0);
-        ui.spacing_mut().slider_width = 160.0;
-        ui.add(egui::Slider::new(&mut controls.dyno, 0.0..=60.0).text(mono("NM", 11.0, DIM)));
-        ui.add_space(14.0);
-        for hint in ["[W]  THROTTLE", "[S]  STARTER (HOLD)", "[I]  IGNITION"] {
-            ui.label(mono(hint, 12.0, DIM));
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            led(ui, snap.gauges.ignition, "IGNITION");
+            led(ui, snap.gauges.starter, "STARTER");
+            ui.add_space(10.0);
+            bar(ui, "THROTTLE", snap.gauges.throttle as f32, CYAN);
+            match &snap.drive {
+                Some(d) => {
+                    bar(ui, "CLUTCH", d.clutch as f32, ACCENT);
+                    bar(ui, "BRAKE", d.brake as f32, NEEDLE);
+                    ui.add_space(10.0);
+                    for hint in [
+                        "[W] THROTTLE   [C] CLUTCH",
+                        "[SPACE] BRAKE  [R] RESET",
+                        "[X]/[Z] SHIFT  [1-6] [N] GEAR",
+                        "[S] STARTER    [I] IGNITION",
+                        "[G] RIG: TO DYNO",
+                    ] {
+                        ui.label(mono(hint, 12.0, DIM));
+                    }
+                }
+                None => {
+                    bar(ui, "DYNO LOAD", controls.dyno / 60.0, ACCENT);
+                    ui.add_space(6.0);
+                    ui.spacing_mut().slider_width = 160.0;
+                    ui.add(
+                        egui::Slider::new(&mut controls.dyno, 0.0..=60.0)
+                            .text(mono("NM", 11.0, DIM)),
+                    );
+                    ui.add_space(14.0);
+                    for hint in ["[W]  THROTTLE", "[S]  STARTER (HOLD)", "[I]  IGNITION"] {
+                        ui.label(mono(hint, 12.0, DIM));
+                    }
+                    if snap.can_toggle_rig {
+                        ui.label(mono("[G]  RIG: TO CAR", 12.0, DIM));
+                    }
+                }
+            }
+        });
+        if let Some(d) = &snap.drive {
+            ui.add_space(14.0);
+            gear_panel(ui, d);
+            ui.add_space(14.0);
+            assists_panel(ui, controls);
         }
+    });
+}
+
+/// Big gear letter plus the clutch-slip lamp.
+fn gear_panel(ui: &mut Ui, d: &DriveView) {
+    ui.vertical(|ui| {
+        let (resp, p) = ui.allocate_painter(vec2(84.0, 96.0), Sense::hover());
+        let rect = resp.rect;
+        p.rect_filled(rect, CornerRadius::same(8), PANEL);
+        p.text(
+            pos2(rect.center().x, rect.top() + 12.0),
+            Align2::CENTER_CENTER,
+            "GEAR",
+            FontId::monospace(10.0),
+            DIM,
+        );
+        let label = d.gear.map(|g| g.to_string()).unwrap_or_else(|| "N".into());
+        let col = if d.clutch_slipping { WARN } else { TEXT };
+        p.text(
+            rect.center() + vec2(0.0, 10.0),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::monospace(46.0),
+            col,
+        );
+        led(ui, d.clutch_slipping, "SLIP");
+    });
+}
+
+fn assists_panel(ui: &mut Ui, controls: &mut Controls) {
+    ui.vertical(|ui| {
+        ui.label(mono("ASSISTS", 12.0, DIM));
+        ui.add_space(2.0);
+        let a = &mut controls.assists;
+        let mut changed = false;
+        for (on, label) in [
+            (&mut a.launch, "AUTO-CLUTCH LAUNCH"),
+            (&mut a.stall_guard, "STALL GUARD"),
+            (&mut a.shift_clutch, "AUTO-CLUTCH SHIFT"),
+            (&mut a.blip, "AUTO BLIP"),
+        ] {
+            changed |= ui.checkbox(on, mono(label, 12.0, TEXT)).changed();
+        }
+        controls.assists_changed |= changed;
     });
 }
 

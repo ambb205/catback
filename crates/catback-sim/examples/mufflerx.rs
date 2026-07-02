@@ -9,7 +9,7 @@
 //! Usage: cargo run --release -p catback-sim --example mufflerx [-- engines/s54.ron]
 
 use catback_audio::{AudioParams, ExhaustChain};
-use catback_sim::{Engine, EngineConfig, DT, SIM_RATE};
+use catback_sim::{Engine, EngineConfig, Powertrain, DT, SIM_RATE};
 use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 use std::path::{Path, PathBuf};
@@ -30,8 +30,15 @@ fn main() {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/s54.ron"));
     let base = EngineConfig::load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let ir = base.audio.impulse_response.as_ref().and_then(|rel| {
-        let root = path.parent().and_then(|p| p.parent()).unwrap_or(Path::new("."));
-        let ir_path = if Path::new(rel).is_file() { PathBuf::from(rel) } else { root.join(rel) };
+        let root = path
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap_or(Path::new("."));
+        let ir_path = if Path::new(rel).is_file() {
+            PathBuf::from(rel)
+        } else {
+            root.join(rel)
+        };
         catback_audio::load_ir_wav(&ir_path, SIM_RATE).ok()
     });
     println!("=== MUFFLER ABSORPTION SWEEP: {} ===", base.name);
@@ -52,7 +59,7 @@ fn main() {
 }
 
 fn run_script(cfg: &EngineConfig, ir: Option<&[f32]>) -> Vec<Capture> {
-    let mut engine = Engine::from_config(cfg).expect("build engine");
+    let mut sim = Powertrain::dyno(Engine::from_config(cfg).expect("build engine"));
     let params = AudioParams {
         volume: cfg.audio.volume as f32,
         convolution: cfg.audio.convolution as f32,
@@ -66,12 +73,12 @@ fn run_script(cfg: &EngineConfig, ir: Option<&[f32]>) -> Vec<Capture> {
     let mut t = 0.0;
     let mut caught = false;
     while t < 3.0 {
-        engine.inputs.ignition = t >= 0.2;
-        if !caught && engine.rpm() > 1000.0 {
+        sim.engine.inputs.ignition = t >= 0.2;
+        if !caught && sim.engine.rpm() > 1000.0 {
             caught = true;
         }
-        engine.inputs.starter = t >= 0.2 && !caught;
-        chain.process(engine.step(DT) as f32);
+        sim.engine.inputs.starter = t >= 0.2 && !caught;
+        chain.process(sim.step(DT) as f32);
         t += DT;
     }
     assert!(caught, "engine never caught");
@@ -81,19 +88,23 @@ fn run_script(cfg: &EngineConfig, ir: Option<&[f32]>) -> Vec<Capture> {
     // Dyno-held steady points at 60% and 80% of the limiter.
     for frac in [0.6, 0.8] {
         let target = frac * cfg.ignition.rev_limit_rpm;
-        engine.inputs.throttle = 0.85;
+        sim.engine.inputs.throttle = 0.85;
         let mut i_acc = 0.0f64;
         let mut cap = Capture {
-            label: if frac < 0.7 { "steady 60%" } else { "steady 80%" },
+            label: if frac < 0.7 {
+                "steady 60%"
+            } else {
+                "steady 80%"
+            },
             flow: Vec::new(),
             wet: Vec::new(),
         };
         let mut pt = 0.0;
         while pt < 4.0 {
-            let err = engine.rpm() - target;
+            let err = sim.engine.rpm() - target;
             i_acc = (i_acc + err * DT).clamp(-4000.0, 4000.0);
-            engine.inputs.dyno_nm = (0.35 * err + 0.9 * i_acc).clamp(0.0, 2000.0);
-            let flow = engine.step(DT) as f32;
+            sim.set_dyno((0.35 * err + 0.9 * i_acc).clamp(0.0, 2000.0));
+            let flow = sim.step(DT) as f32;
             let wet = chain.process(flow);
             if pt >= 2.5 {
                 cap.flow.push(flow);
@@ -105,18 +116,22 @@ fn run_script(cfg: &EngineConfig, ir: Option<&[f32]>) -> Vec<Capture> {
     }
 
     // Free-rev blip to the limiter, then full lift: overrun capture.
-    engine.inputs.dyno_nm = 0.0;
-    engine.inputs.throttle = 1.0;
+    sim.set_dyno(0.0);
+    sim.engine.inputs.throttle = 1.0;
     let mut pt = 0.0;
     while pt < 1.2 {
-        chain.process(engine.step(DT) as f32);
+        chain.process(sim.step(DT) as f32);
         pt += DT;
     }
-    engine.inputs.throttle = 0.0;
-    let mut cap = Capture { label: "overrun", flow: Vec::new(), wet: Vec::new() };
+    sim.engine.inputs.throttle = 0.0;
+    let mut cap = Capture {
+        label: "overrun",
+        flow: Vec::new(),
+        wet: Vec::new(),
+    };
     let mut pt = 0.0;
     while pt < 2.0 {
-        let flow = engine.step(DT) as f32;
+        let flow = sim.step(DT) as f32;
         let wet = chain.process(flow);
         if pt >= 0.2 {
             cap.flow.push(flow);
@@ -193,9 +208,5 @@ fn band_stats(sig: &[f32]) -> (f32, f32, f32) {
             pf = b as f32 * bin_hz;
         }
     }
-    (
-        (2.0 * total).sqrt() as f32,
-        (2.0 * band).sqrt() as f32,
-        pf,
-    )
+    ((2.0 * total).sqrt() as f32, (2.0 * band).sqrt() as f32, pf)
 }

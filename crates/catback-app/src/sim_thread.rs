@@ -3,8 +3,13 @@
 //! UI communication is a command channel in and a mutex'd snapshot out —
 //! nothing on the audio callback path ever locks.
 
+use crate::driver::{AssistToggles, Driver};
 use catback_audio::{AudioParams, ExhaustChain, Resampler};
-use catback_sim::{Engine, EngineConfig, Gauges, ViewState, DT, SIM_RATE};
+use catback_sim::powertrain::Rig;
+use catback_sim::{
+    Car, CarConfig, DriveView, Engine, EngineConfig, Gauges, GearRequest, Powertrain, ViewState,
+    DT, SIM_RATE,
+};
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -16,11 +21,23 @@ pub enum Command {
     Ignition(bool),
     Starter(bool),
     Dyno(f64),
+    /// Clutch pedal key state (held = pedal down).
+    ClutchKey(bool),
+    /// Brake pedal key state.
+    BrakeKey(bool),
+    Shift(GearRequest),
+    ResetCar,
+    /// Swap between the Car rig and the Dyno (the car is parked, not lost).
+    ToggleRig,
+    Assists(AssistToggles),
     /// Live audio-chain knob change from the cockpit.
     Audio(AudioParams),
     /// New engine plus its ready-built presentation chain (the app resolves
     /// and loads the impulse response so this thread never touches disk).
-    Load(Box<EngineConfig>, Box<ExhaustChain>),
+    /// The current Rig is kept — engine swaps drop into the same car.
+    LoadEngine(Box<EngineConfig>, Box<ExhaustChain>),
+    /// New car (with its engine and chain); drive state carries over.
+    LoadCar(Box<CarConfig>, Box<EngineConfig>, Box<ExhaustChain>),
 }
 
 #[derive(Clone, Default)]
@@ -28,6 +45,12 @@ pub struct UiSnapshot {
     pub gauges: Gauges,
     pub view: ViewState,
     pub engine_name: String,
+    /// `Some` when the engine is mounted in a Car rig.
+    pub drive: Option<DriveView>,
+    pub car_name: String,
+    pub assists: Option<AssistToggles>,
+    /// A car is loaded (mounted or parked), so `[G]` can swap rigs.
+    pub can_toggle_rig: bool,
     /// Compute time / simulated time; must stay below 1.0 for real-time audio.
     pub rt_factor: f32,
     pub scope: Vec<f32>,
@@ -38,7 +61,7 @@ const OUT_CHUNK: usize = 256;
 const SCOPE_LEN: usize = 1024;
 
 pub fn spawn(
-    mut engine: Engine,
+    mut pt: Powertrain,
     mut chain: ExhaustChain,
     mut producer: rtrb::Producer<f32>,
     out_rate: u32,
@@ -48,6 +71,8 @@ pub fn spawn(
     thread::Builder::new()
         .name("catback-sim".into())
         .spawn(move || {
+            let mut driver = Driver::default();
+            let mut parked_car: Option<Car> = None;
             let mut rs = Resampler::new(SIM_RATE, out_rate);
             let mut in_buf: Vec<f32> = Vec::new();
             let mut out_buf: Vec<f32> = Vec::new();
@@ -59,20 +84,63 @@ pub fn spawn(
             loop {
                 while let Ok(cmd) = rx.try_recv() {
                     match cmd {
-                        Command::Throttle(v) => engine.inputs.throttle = v,
-                        Command::Ignition(b) => engine.inputs.ignition = b,
-                        Command::Starter(b) => engine.inputs.starter = b,
-                        Command::Dyno(v) => engine.inputs.dyno_nm = v,
+                        Command::Throttle(v) => driver.intent.throttle = v,
+                        Command::Ignition(b) => pt.engine.inputs.ignition = b,
+                        Command::Starter(b) => pt.engine.inputs.starter = b,
+                        Command::Dyno(v) => pt.set_dyno(v),
+                        Command::ClutchKey(b) => driver.intent.clutch_key = b,
+                        Command::BrakeKey(b) => driver.intent.brake_key = b,
+                        Command::Shift(req) => driver.request_gear(&mut pt, req),
+                        Command::ResetCar => {
+                            if let Some(car) = pt.car_mut() {
+                                car.reset();
+                            }
+                        }
+                        Command::ToggleRig => {
+                            match std::mem::replace(&mut pt.rig, Rig::Dyno { brake_nm: 0.0 }) {
+                                Rig::Car(c) => {
+                                    parked_car = Some(c);
+                                    status = "rig: dyno (car parked)".into();
+                                }
+                                dyno => match parked_car.take() {
+                                    Some(c) => {
+                                        pt.rig = Rig::Car(c);
+                                        status = "rig: car".into();
+                                    }
+                                    None => {
+                                        pt.rig = dyno;
+                                        status = "no car loaded".into();
+                                    }
+                                },
+                            }
+                        }
+                        Command::Assists(a) => driver.assists = a,
                         Command::Audio(p) => chain.set_params(p),
-                        Command::Load(cfg, new_chain) => match Engine::from_config(&cfg) {
+                        Command::LoadEngine(cfg, new_chain) => match Engine::from_config(&cfg) {
                             Ok(mut fresh) => {
-                                fresh.carry_from(&engine);
-                                engine = fresh;
+                                fresh.carry_from(&pt.engine);
+                                pt.engine = fresh;
                                 chain = *new_chain;
-                                status = format!("hot-reloaded: {}", engine.name);
+                                status = format!("hot-reloaded: {}", pt.engine.name);
                             }
                             Err(e) => status = format!("CONFIG ERROR: {e}"),
                         },
+                        Command::LoadCar(car_cfg, eng_cfg, new_chain) => {
+                            match (Engine::from_config(&eng_cfg), Car::from_config(&car_cfg)) {
+                                (Ok(mut fresh), Ok(mut car)) => {
+                                    fresh.carry_from(&pt.engine);
+                                    if let Some(old) = pt.car().or(parked_car.as_ref()) {
+                                        car.carry_from(old);
+                                    }
+                                    parked_car = None;
+                                    pt.engine = fresh;
+                                    pt.rig = Rig::Car(car);
+                                    chain = *new_chain;
+                                    status = format!("hot-reloaded car: {}", car_cfg.name);
+                                }
+                                (Err(e), _) | (_, Err(e)) => status = format!("CONFIG ERROR: {e}"),
+                            }
+                        }
                     }
                 }
 
@@ -83,9 +151,10 @@ pub fn spawn(
 
                 let n_in = rs.needed_input(OUT_CHUNK);
                 let started = Instant::now();
+                driver.apply(&mut pt, n_in as f64 * DT);
                 in_buf.clear();
                 for _ in 0..n_in {
-                    let flow = engine.step(DT) as f32;
+                    let flow = pt.step(DT) as f32;
                     in_buf.push(chain.process(flow));
                 }
                 out_buf.clear();
@@ -110,9 +179,13 @@ pub fn spawn(
                 chunks += 1;
                 if chunks % 4 == 0 {
                     if let Ok(mut snap) = shared.lock() {
-                        snap.gauges = engine.gauges();
-                        snap.view = engine.view();
-                        snap.engine_name = engine.name.clone();
+                        snap.gauges = pt.engine.gauges();
+                        snap.view = pt.engine.view();
+                        snap.engine_name = pt.engine.name.clone();
+                        snap.drive = pt.car().map(|c| c.view());
+                        snap.car_name = pt.car().map(|c| c.name.clone()).unwrap_or_default();
+                        snap.assists = pt.car().map(|_| driver.assists);
+                        snap.can_toggle_rig = pt.car().is_some() || parked_car.is_some();
                         snap.rt_factor = rt_ema;
                         snap.status = status.clone();
                         snap.scope.clear();

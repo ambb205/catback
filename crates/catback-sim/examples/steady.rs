@@ -20,7 +20,7 @@
 //! Usage: cargo run --release -p catback-sim --example steady [-- engines/s54.ron]
 
 use catback_audio::{AudioParams, ExhaustChain};
-use catback_sim::{Engine, EngineConfig, DT, SIM_RATE};
+use catback_sim::{Engine, EngineConfig, Powertrain, DT, SIM_RATE};
 use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 use std::io::Write;
@@ -43,8 +43,8 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/s54.ron"));
     let cfg = EngineConfig::load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let mut engine = Engine::from_config(&cfg).expect("build engine");
-    println!("=== STEADY-STATE ANALYSIS: {} ===", engine.name);
+    let mut pt = Powertrain::dyno(Engine::from_config(&cfg).expect("build engine"));
+    println!("=== STEADY-STATE ANALYSIS: {} ===", pt.engine.name);
 
     let params = AudioParams {
         volume: cfg.audio.volume as f32,
@@ -88,12 +88,12 @@ fn main() {
     let mut t = 0.0f64;
     let mut caught = false;
     while t < 3.0 {
-        engine.inputs.ignition = t >= 0.2;
-        if !caught && engine.rpm() > 1000.0 {
+        pt.engine.inputs.ignition = t >= 0.2;
+        if !caught && pt.engine.rpm() > 1000.0 {
             caught = true;
         }
-        engine.inputs.starter = t >= 0.2 && !caught;
-        engine.step(DT);
+        pt.engine.inputs.starter = t >= 0.2 && !caught;
+        pt.step(DT);
         t += DT;
     }
     assert!(caught, "engine never caught");
@@ -146,19 +146,19 @@ fn main() {
             },
         ];
 
-        engine.inputs.throttle = throttle;
-        let mut dyno = engine.inputs.dyno_nm;
+        pt.engine.inputs.throttle = throttle;
+        let mut dyno = pt.dyno_nm();
         let mut rpm_acc = 0.0f64;
         let mut rpm_n = 0usize;
         let (mut te, mut i_acc) = (0.0f64, 0.0f64);
         let mut phase_t = 0.0f64;
         while phase_t < SETTLE_S + CAPTURE_S {
             // PI on the dyno brake: positive error (rpm high) -> more brake.
-            let err = engine.rpm() - target;
+            let err = pt.engine.rpm() - target;
             i_acc = (i_acc + err * DT).clamp(-4000.0, 4000.0);
             dyno = (0.35 * err + 0.9 * i_acc).clamp(0.0, 2000.0);
-            engine.inputs.dyno_nm = dyno;
-            let flow = engine.step(DT) as f32;
+            pt.set_dyno(dyno);
+            let flow = pt.step(DT) as f32;
             te += DT;
             let capturing = phase_t >= SETTLE_S;
             for s in &mut stages {
@@ -171,7 +171,7 @@ fn main() {
                 }
             }
             if capturing {
-                rpm_acc += engine.rpm();
+                rpm_acc += pt.engine.rpm();
                 rpm_n += 1;
             }
             phase_t += DT;

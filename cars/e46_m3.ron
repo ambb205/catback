@@ -1,0 +1,29 @@
+// BMW E46 M3 — the Showcase Car (drives-right acceptance, ADR-0009).
+// Published figures to judge pulls against: 0-60 mph ~4.9-5.2 s,
+// quarter mile ~13.5 s @ ~106 mph, top speed limited 250 km/h.
+CarConfig(
+    name: "BMW E46 M3",
+    engine: "engines/s54.ron",
+
+    mass_kg: 1570.0,
+    wheel_radius_m: 0.32,   // 255/40 ZR18 rear, loaded
+    drag_cda_m2: 0.69,      // Cd ~0.33 x A ~2.09 m²
+    rolling_coeff: 0.013,
+    brake_force_n: 15000.0, // ~1.0 g
+
+    gearbox: (
+        // Getrag 420G six-speed.
+        ratios: [4.23, 2.53, 1.67, 1.23, 1.00, 0.83],
+        final_drive: 3.62,
+        input_inertia_kgm2: 0.02,
+    ),
+    clutch: (
+        capacity_nm: 650.0, // ~1.8x the S54's peak torque
+        engage_gate: 0.25,
+    ),
+    driveline: (
+        // Lumped at the wheel; puts the shuffle mode near 12 Hz in 1st.
+        stiffness_nm_per_rad: 25000.0,
+        damping_nms_per_rad: 170.0,
+    ),
+)

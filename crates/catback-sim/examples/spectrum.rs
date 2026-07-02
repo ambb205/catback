@@ -13,7 +13,7 @@
 //! Usage: cargo run -p catback-sim --example spectrum [-- engines/s54.ron]
 
 use catback_audio::{AudioParams, ExhaustChain};
-use catback_sim::{Engine, EngineConfig, DT, SIM_RATE};
+use catback_sim::{Engine, EngineConfig, Powertrain, DT, SIM_RATE};
 use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 use std::path::{Path, PathBuf};
@@ -29,8 +29,8 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/s54.ron"));
     let cfg = EngineConfig::load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let mut engine = Engine::from_config(&cfg).expect("build engine");
-    println!("=== SPECTRUM ANALYSIS: {} ===", engine.name);
+    let mut pt = Powertrain::dyno(Engine::from_config(&cfg).expect("build engine"));
+    println!("=== SPECTRUM ANALYSIS: {} ===", pt.engine.name);
     println!("scenario: catch, idle to 3s, throttle pegged 3s-7s, full lift at 7s, end 11s\n");
 
     let params = AudioParams {
@@ -65,18 +65,18 @@ fn main() {
     let mut t = 0.0f64;
     let mut i = 0usize;
     while t < total {
-        engine.inputs.ignition = t >= 0.5;
-        if !caught && engine.rpm() > 1000.0 {
+        pt.engine.inputs.ignition = t >= 0.5;
+        if !caught && pt.engine.rpm() > 1000.0 {
             caught = true;
         }
-        engine.inputs.starter = t >= 0.5 && !caught && t < 3.0;
-        engine.inputs.throttle = if (3.0..7.0).contains(&t) { 1.0 } else { 0.0 };
-        let flow = engine.step(DT) as f32;
+        pt.engine.inputs.starter = t >= 0.5 && !caught && t < 3.0;
+        pt.engine.inputs.throttle = if (3.0..7.0).contains(&t) { 1.0 } else { 0.0 };
+        let flow = pt.step(DT) as f32;
         flow_sig.push(flow);
         dry_sig.push(chain_dry.process(flow));
         wet_sig.push(chain_wet.process(flow));
         if i % HOP == 0 {
-            rpm_log.push(engine.rpm() as f32);
+            rpm_log.push(pt.engine.rpm() as f32);
         }
         t += DT;
         i += 1;

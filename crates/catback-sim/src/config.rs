@@ -180,3 +180,62 @@ impl EngineConfig {
         Self::from_ron_str(&s)
     }
 }
+
+/// Declarative description of one car — the vehicle an engine mounts in.
+/// Cars and engines compose by reference, never by embedding (ADR-0009):
+/// `engine` is a path to an Engine Config, workspace-root-relative (falling
+/// back to resolution beside the car file's parent, like IR paths).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CarConfig {
+    pub name: String,
+    pub engine: String,
+    pub mass_kg: f64,
+    pub wheel_radius_m: f64,
+    /// Aerodynamic drag area Cd·A, m².
+    pub drag_cda_m2: f64,
+    pub rolling_coeff: f64,
+    /// Total braking force at full pedal, N.
+    pub brake_force_n: f64,
+    pub gearbox: GearboxConfig,
+    pub clutch: ClutchConfig,
+    pub driveline: DrivelineConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GearboxConfig {
+    /// Forward ratios, 1st → top.
+    pub ratios: Vec<f64>,
+    pub final_drive: f64,
+    /// Clutch disc + input shaft inertia, kg·m². Small by design: locking
+    /// the clutch only merges the crank with this, not the whole car —
+    /// that's what keeps the stick-slip transition benign (ADR-0008).
+    pub input_inertia_kgm2: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClutchConfig {
+    /// Torque the clutch transmits fully engaged, Nm.
+    pub capacity_nm: f64,
+    /// Engagement below which a gear change is accepted (clutch-gated shift).
+    pub engage_gate: f64,
+}
+
+/// Lumped torsional compliance between the gearbox and the car's reflected
+/// mass (clutch-hub springs + halfshaft wind-up), expressed at the wheel.
+/// This is where launch bucking and shift shunt come from (ADR-0008).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DrivelineConfig {
+    pub stiffness_nm_per_rad: f64,
+    pub damping_nms_per_rad: f64,
+}
+
+impl CarConfig {
+    pub fn from_ron_str(s: &str) -> Result<Self, String> {
+        ron::from_str(s).map_err(|e| e.to_string())
+    }
+
+    pub fn load(path: &std::path::Path) -> Result<Self, String> {
+        let s = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        Self::from_ron_str(&s)
+    }
+}

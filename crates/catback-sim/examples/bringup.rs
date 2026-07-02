@@ -5,7 +5,7 @@
 //! Usage: cargo run -p catback-sim --example bringup [-- engines/s54.ron]
 
 use catback_audio::{AudioParams, ExhaustChain};
-use catback_sim::{Engine, EngineConfig, DT, SIM_RATE};
+use catback_sim::{Engine, EngineConfig, Powertrain, DT, SIM_RATE};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -16,8 +16,9 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/thumper.ron"));
     let cfg = EngineConfig::load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let mut engine = Engine::from_config(&cfg).expect("build engine");
-    println!("=== {} ===", engine.name);
+    let engine = Engine::from_config(&cfg).expect("build engine");
+    let mut pt = Powertrain::dyno(engine);
+    println!("=== {} ===", pt.engine.name);
 
     let params = AudioParams {
         volume: cfg.audio.volume as f32,
@@ -63,14 +64,14 @@ fn main() {
     let mut next_report = 0.0f64;
     let wall = Instant::now();
     while t < total {
-        engine.inputs.ignition = t >= 0.5;
-        let rpm = engine.rpm();
+        pt.engine.inputs.ignition = t >= 0.5;
+        let rpm = pt.engine.rpm();
         if !caught && rpm > 1000.0 {
             caught = true;
             println!("t={t:5.2}s  CAUGHT at {rpm:6.0} rpm");
         }
-        engine.inputs.starter = t >= 0.5 && !caught && t < 4.0;
-        engine.inputs.throttle = if t < 7.0 {
+        pt.engine.inputs.starter = t >= 0.5 && !caught && t < 4.0;
+        pt.engine.inputs.throttle = if t < 7.0 {
             0.0
         } else if t < 8.0 {
             (t - 7.0) * 0.8
@@ -83,7 +84,7 @@ fn main() {
             0.0
         };
 
-        let flow = engine.step(DT);
+        let flow = pt.step(DT);
         flow_peak = flow.abs().max(flow_peak);
         flow_rate_peak = ((flow - flow_prev) / DT).abs().max(flow_rate_peak);
         flow_prev = flow;
@@ -92,10 +93,10 @@ fn main() {
         if t >= next_report {
             println!(
                 "t={t:5.2}s  rpm={:6.0}  map={:5.1} kPa  torque={:6.1} Nm  thr={:4.2}",
-                engine.rpm(),
-                engine.gauges().map_kpa,
-                engine.gauges().torque_nm,
-                engine.gauges().throttle,
+                pt.engine.rpm(),
+                pt.engine.gauges().map_kpa,
+                pt.engine.gauges().torque_nm,
+                pt.engine.gauges().throttle,
             );
             next_report += 0.5;
         }

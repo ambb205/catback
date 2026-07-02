@@ -2,8 +2,9 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
-/// Watch `dir` for changes to `.ron` files. The watcher must be kept alive.
-pub fn watch(dir: &Path) -> anyhow::Result<(RecommendedWatcher, Receiver<PathBuf>)> {
+/// Watch dirs for changes to `.ron` files (engines and cars). Dirs that don't
+/// exist are skipped. The watcher must be kept alive.
+pub fn watch(dirs: &[&Path]) -> anyhow::Result<(RecommendedWatcher, Receiver<PathBuf>)> {
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(ev) = res {
@@ -16,6 +17,10 @@ pub fn watch(dir: &Path) -> anyhow::Result<(RecommendedWatcher, Receiver<PathBuf
             }
         }
     })?;
-    watcher.watch(dir, RecursiveMode::NonRecursive)?;
+    for dir in dirs {
+        if dir.is_dir() {
+            watcher.watch(dir, RecursiveMode::NonRecursive)?;
+        }
+    }
     Ok((watcher, rx))
 }

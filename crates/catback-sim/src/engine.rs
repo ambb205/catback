@@ -29,7 +29,6 @@ pub struct Inputs {
     pub throttle: f64,
     pub ignition: bool,
     pub starter: bool,
-    pub dyno_nm: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -40,7 +39,6 @@ pub struct Gauges {
     pub throttle: f64,
     pub ignition: bool,
     pub starter: bool,
-    pub dyno_nm: f64,
     pub rev_limit_rpm: f64,
 }
 
@@ -275,9 +273,35 @@ impl Engine {
         xorshift_unit(&mut self.rng)
     }
 
-    /// Advance one step of `dt` seconds. Returns tailpipe mass flow (kg/s,
-    /// positive out of the pipe) — the raw audio source signal (ADR-0001).
-    pub fn step(&mut self, dt: f64) -> f64 {
+    /// Crank state `(θ, ω)`. The engine never integrates these itself — the
+    /// Powertrain solver owns every rotational DOF (ADR-0007).
+    pub fn crank(&self) -> (f64, f64) {
+        (self.theta, self.omega)
+    }
+
+    pub fn inertia(&self) -> f64 {
+        self.inertia
+    }
+
+    /// Move the crank to its post-integration state and apply piston work on
+    /// the gas (chamber volumes follow the new angle). The Powertrain solver
+    /// calls this exactly once after each `step_gas`.
+    pub fn set_crank(&mut self, theta: f64, omega: f64) {
+        self.theta = theta;
+        self.omega = omega;
+        for i in 0..self.chambers.len() {
+            let ch = &mut self.chambers[i];
+            let v_new = self.mech.volume(i, self.theta);
+            ch.energy -= ch.pressure() * (v_new - ch.geom);
+            ch.geom = v_new;
+        }
+    }
+
+    /// Advance the gas network and combustion one step of `dt` seconds at the
+    /// current crank state, without moving the crank. Returns (net shaft
+    /// torque Nm = gas − friction + starter, tailpipe mass flow kg/s — the
+    /// raw audio source signal, ADR-0001).
+    pub fn step_gas(&mut self, dt: f64) -> (f64, f64) {
         let slew = THROTTLE_SLEW * dt;
         self.throttle_actual +=
             (self.inputs.throttle.clamp(0.0, 1.0) - self.throttle_actual).clamp(-slew, slew);
@@ -428,12 +452,13 @@ impl Engine {
             ch.apply();
         }
 
-        // Torque by virtual work (ADR-0002), then integrate the single DOF.
+        // Torque by virtual work (ADR-0002). The crank DOF itself is
+        // integrated by the Powertrain solver, not here (ADR-0007).
         let mut t_gas = 0.0;
         for i in 0..self.chambers.len() {
             t_gas += (self.chambers[i].pressure() - P_ATM) * self.mech.dv_dtheta(i, self.theta);
         }
-        // tanh gives friction/brake a smooth sign so the crank can settle at rest.
+        // tanh gives friction a smooth sign so the crank can settle at rest.
         let smooth_sign = (self.omega * 2.0).tanh();
         let t_friction = self.fric_const * smooth_sign + self.fric_visc * self.omega;
         let t_starter = if self.inputs.starter && self.omega < self.starter_max {
@@ -441,24 +466,11 @@ impl Engine {
         } else {
             0.0
         };
-        let t_dyno = self.inputs.dyno_nm.max(0.0) * smooth_sign;
-        let t_net = t_gas - t_friction - t_dyno + t_starter;
-
-        self.omega += t_net / self.inertia * dt;
-        self.theta = wrap(self.theta + self.omega * dt, CYCLE);
-
-        // Piston work on the gas: update chamber volumes to the new angle.
-        for i in 0..self.chambers.len() {
-            let ch = &mut self.chambers[i];
-            let v_new = self.mech.volume(i, self.theta);
-            ch.energy -= ch.pressure() * (v_new - ch.geom);
-            ch.geom = v_new;
-        }
 
         let ema = (dt / 0.3).min(1.0);
         self.torque_ema += ((t_gas - t_friction) - self.torque_ema) * ema;
 
-        tail_flow
+        (t_gas - t_friction + t_starter, tail_flow)
     }
 
     /// Everything the engine view needs for one frame, renderer-agnostic.
@@ -498,7 +510,6 @@ impl Engine {
             throttle: self.throttle_actual,
             ignition: self.inputs.ignition,
             starter: self.inputs.starter,
-            dyno_nm: self.inputs.dyno_nm,
             rev_limit_rpm: self.rev_limit_rpm,
         }
     }

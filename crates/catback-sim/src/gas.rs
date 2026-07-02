@@ -284,8 +284,8 @@ impl Pipe {
             let at = |i: isize| old[i.clamp(0, n as isize) as usize];
             for i in 1..n {
                 let i_ = i as isize;
-                let lap4 = at(i_ - 2) - 4.0 * at(i_ - 1) + 6.0 * at(i_) - 4.0 * at(i_ + 1)
-                    + at(i_ + 2);
+                let lap4 =
+                    at(i_ - 2) - 4.0 * at(i_ - 1) + 6.0 * at(i_) - 4.0 * at(i_ + 1) + at(i_ + 2);
                 self.flows[i] -= PIPE_HYPERVISC * lap4;
             }
         }
