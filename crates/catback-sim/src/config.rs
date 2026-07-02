@@ -132,8 +132,9 @@ pub struct ExhaustBankConfig {
 }
 
 /// An expansion chamber plus exit tailpipe. The area mismatch reflects pulse
-/// energy (reactive silencing); `absorption` models packing that damps what's
-/// left (0 = empty chamber, 1 = heavily packed).
+/// energy (reactive silencing). `absorption` is retained in the config for a
+/// future non-reflective packing model; it must not be implemented as added
+/// tailpipe flow resistance, which turns the outlet into a high-Q whistle.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MufflerConfig {
     pub volume_l: f64,

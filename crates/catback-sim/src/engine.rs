@@ -13,6 +13,13 @@ const CHAMBER_COOL_RATE: f64 = 18.0;
 const PLENUM_COOL_RATE: f64 = 4.0;
 const THROTTLE_CD: f64 = 0.75;
 const THROTTLE_SLEW: f64 = 8.0; // fraction per second, smooths input zipper
+/// Blowdown jet turbulence: relative modulation of the effective exhaust
+/// valve area. A valve jet is strongly turbulent (intensity ~20-40% near the
+/// vena contracta); without it every regime where combustion pulses are weak
+/// collapses to a pure pumping tone — a synthesizer, not an engine. Injecting
+/// the noise at the valve, per cylinder, lets the header/collector/muffler
+/// filter it like any other wave, so it stays consistent across engine builds.
+const JET_TURBULENCE: f64 = 0.3;
 /// IAC valve: max extra area as a fraction of the throttle bore, and its slew rate.
 const IAC_MAX_FRAC: f64 = 0.06;
 const IAC_SLEW: f64 = 2.5;
@@ -107,7 +114,23 @@ pub struct Engine {
     /// like any EFI car. Without it every overrun cycle pumps combustible
     /// mixture into the hot exhaust and decel becomes a continuous explosion.
     fuel_cut: bool,
+    /// Seconds until the next overrun re-light window opens (see `step`).
+    relight_timer: f64,
+    /// Seconds of fueling left in the current re-light window.
+    relight_window: f64,
+    /// xorshift64* state for re-light scheduling and blowdown turbulence;
+    /// fixed seed keeps runs reproducible.
+    rng: u64,
+    /// Per-chamber white noise draw for this step's blowdown jets.
+    jet_w: Vec<f64>,
     torque_ema: f64,
+}
+
+fn xorshift_unit(rng: &mut u64) -> f64 {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    (*rng >> 11) as f64 / (1u64 << 53) as f64
 }
 
 impl Engine {
@@ -124,10 +147,14 @@ impl Engine {
             }
             for &ci in &bank.cylinders {
                 if ci >= n {
-                    return Err(format!("exhaust bank references cylinder {ci}, engine has {n}"));
+                    return Err(format!(
+                        "exhaust bank references cylinder {ci}, engine has {n}"
+                    ));
                 }
                 if std::mem::replace(&mut assigned[ci], true) {
-                    return Err(format!("cylinder {ci} appears in more than one exhaust bank"));
+                    return Err(format!(
+                        "cylinder {ci} appears in more than one exhaust bank"
+                    ));
                 }
             }
         }
@@ -172,8 +199,7 @@ impl Engine {
                                     m.tailpipe.length_m,
                                     m.tailpipe.diameter_mm / 1000.0,
                                     q_charge,
-                                )?
-                                .with_friction_mult(1.0 + 9.0 * m.absorption.clamp(0.0, 1.0)),
+                                )?,
                             ))
                         })
                         .transpose()?,
@@ -224,6 +250,10 @@ impl Engine {
             inputs: Inputs::default(),
             throttle_actual: 0.0,
             fuel_cut: false,
+            relight_timer: 0.0,
+            relight_window: 0.0,
+            rng: 0xA076_1D64_78BD_642F,
+            jet_w: vec![0.0; n],
             torque_ema: 0.0,
             mech,
         })
@@ -241,6 +271,10 @@ impl Engine {
         self.omega * 60.0 / TAU
     }
 
+    fn rand_unit(&mut self) -> f64 {
+        xorshift_unit(&mut self.rng)
+    }
+
     /// Advance one step of `dt` seconds. Returns tailpipe mass flow (kg/s,
     /// positive out of the pipe) — the raw audio source signal (ADR-0001).
     pub fn step(&mut self, dt: f64) -> f64 {
@@ -248,22 +282,48 @@ impl Engine {
         self.throttle_actual +=
             (self.inputs.throttle.clamp(0.0, 1.0) - self.throttle_actual).clamp(-slew, slew);
 
-        // DFCO with hysteresis: cut fuel on closed-throttle overrun, resume on
-        // throttle or as rpm falls toward idle (which is where the light,
-        // sporadic re-light pops belong).
+        // DFCO with hysteresis, keyed to the *commanded* throttle. Keying it
+        // to the slewed opening left ~120 ms of fueling into a closing
+        // throttle at speed — those increasingly dilute charges misfired and
+        // dumped into the hot exhaust, so every lift began with an explosion
+        // louder than WOT. The pedal is the ECU's signal; cut with it.
         let rpm = self.rpm();
+        let pedal = self.inputs.throttle.clamp(0.0, 1.0);
         if self.fuel_cut {
-            if self.throttle_actual > 0.05 || rpm < 1500.0 {
+            if pedal > 0.05 || rpm < 1500.0 {
                 self.fuel_cut = false;
+                self.relight_window = 0.0;
             }
-        } else if self.throttle_actual < 0.02 && rpm > 2200.0 {
+        } else if pedal < 0.02 && rpm > 2200.0 {
             self.fuel_cut = true;
+            self.relight_timer = 0.25; // settle before the first crackle
         }
+
+        // Overrun re-light: a fully motored engine collapses to a bare pumping
+        // tone at 6x the cycle frequency — a trumpet note, not a car. Real
+        // overrun crackles: fuel reinstatement blips and residuals re-light
+        // sporadically, and at overrun dilution those charges misfire into
+        // the hot exhaust as burble. Admit a couple of cycles' worth of
+        // charge at random intervals — rate-limited, unlike the continuous
+        // overrun fueling that made decel one long explosion.
+        if self.fuel_cut && self.omega > 1.0 {
+            self.relight_timer -= dt;
+            if self.relight_timer <= 0.0 {
+                self.relight_window = 2.0 * CYCLE / self.omega;
+                self.relight_timer = 0.15 + 0.45 * self.rand_unit();
+            }
+        }
+        let fueling = if self.fuel_cut {
+            self.relight_window > 0.0
+        } else {
+            true
+        };
+        self.relight_window = (self.relight_window - dt).max(0.0);
 
         // Ambient is an infinite reservoir; inflow is combustible premixed
         // charge only when fueling (premixed-charge assumption + DFCO).
         self.ambient = Volume::new_ambient(1000.0);
-        self.ambient.fresh = if self.fuel_cut { 0.0 } else { self.ambient.mass };
+        self.ambient.fresh = if fueling { self.ambient.mass } else { 0.0 };
 
         let theta_prev = self.theta;
 
@@ -277,7 +337,13 @@ impl Engine {
         let thr_area = self.throttle_area
             * (self.idle_bleed + (1.0 - self.idle_bleed) * self.throttle_actual)
             + self.throttle_area * IAC_MAX_FRAC * self.iac;
-        gas::exchange(&mut self.ambient, &mut self.plenum, thr_area, THROTTLE_CD, dt);
+        gas::exchange(
+            &mut self.ambient,
+            &mut self.plenum,
+            thr_area,
+            THROTTLE_CD,
+            dt,
+        );
         // Intake: plenum → runner (inertial inlet) … runner outlet → valve → chamber.
         for i in 0..self.chambers.len() {
             let phi = wrap(self.theta - self.mech.fire_angle(i), CYCLE);
@@ -294,16 +360,22 @@ impl Engine {
             self.runners[i].step(Some(&mut self.plenum), None, dt);
         }
         // Exhaust: chamber → valve → primary (closed at valve end) → collector → pipe → out.
+        // Fresh white noise per cylinder per step for the blowdown jets;
+        // drawn before the bank loop so the borrows stay disjoint.
+        for w in &mut self.jet_w {
+            *w = 2.0 * xorshift_unit(&mut self.rng) - 1.0;
+        }
         let mut tail_flow = 0.0;
         for bank in &mut self.banks {
             for (i, primary) in &mut bank.primaries {
                 let phi = wrap(self.theta - self.mech.fire_angle(*i), CYCLE);
                 let a_ex = self.exhaust_valve.area(phi);
                 if a_ex > 0.0 {
+                    let a_turb = a_ex * (1.0 + JET_TURBULENCE * self.jet_w[*i]);
                     gas::exchange(
                         &mut self.chambers[*i],
                         primary.inlet_mut(),
-                        a_ex,
+                        a_turb,
                         self.exhaust_valve.cd,
                         dt,
                     );
@@ -319,7 +391,8 @@ impl Engine {
                 }
                 None => {
                     tail_flow +=
-                        bank.pipe.step(Some(&mut bank.collector), Some(&mut self.ambient), dt);
+                        bank.pipe
+                            .step(Some(&mut bank.collector), Some(&mut self.ambient), dt);
                 }
             }
         }
@@ -358,8 +431,7 @@ impl Engine {
         // Torque by virtual work (ADR-0002), then integrate the single DOF.
         let mut t_gas = 0.0;
         for i in 0..self.chambers.len() {
-            t_gas +=
-                (self.chambers[i].pressure() - P_ATM) * self.mech.dv_dtheta(i, self.theta);
+            t_gas += (self.chambers[i].pressure() - P_ATM) * self.mech.dv_dtheta(i, self.theta);
         }
         // tanh gives friction/brake a smooth sign so the crank can settle at rest.
         let smooth_sign = (self.omega * 2.0).tanh();

@@ -123,14 +123,16 @@ pub struct Pipe {
     /// Face mass flows, kg/s, positive toward the outlet. `flows[0]` is the
     /// inlet face, `flows[cells.len()]` the outlet face.
     flows: Vec<f64>,
+    /// Start-of-substep copy of `flows` for the hyperviscosity stencil.
+    flow_scratch: Vec<f64>,
     area: f64,
     dx: f64,
     diameter: f64,
     /// Heat released per kg of fresh charge that autoignites in a hot cell
     /// (decel pops and burble). Zero disables afterburn.
     q_afterburn: f64,
-    /// Scales the linear wall friction — >1 models absorptive packing
-    /// (muffler wool damping the waves without blocking mean flow).
+    /// Scales linear wall/friction losses for pipes that intentionally need
+    /// more flow resistance.
     friction_mult: f64,
 }
 
@@ -163,11 +165,17 @@ const PIPE_FRICTION: f64 = 30.0;
 /// resonances from building to unphysical amplitudes while leaving
 /// small-signal acoustics almost untouched (Darcy f_D ≈ 0.04).
 const PIPE_TURB_FRICTION: f64 = 0.02;
-/// Artificial viscosity on face flows. The discrete ladder disperses waves
-/// near its ~5–6 kHz cutoff, and sharp blowdown edges at high rpm ring there
-/// inharmonically (audible screech); this diffusion kills grid-scale modes
-/// while leaving the audible band essentially untouched. Stability: < 0.25.
-const PIPE_VISCOSITY: f64 = 0.18;
+/// 4th-order hyperviscosity on face flows. The discrete ladder disperses
+/// waves near its ~5–6 kHz cutoff, and sharp blowdown edges at high rpm ring
+/// there inharmonically (audible screech). Cutoff modes barely propagate
+/// (group velocity → 0), so killing them is about per-step decay; audible
+/// waves cross a 2.4 m pipe in ~240 steps, so per-step damping there must be
+/// tiny. A Laplacian (∝ sin²(kΔx/2)) can't separate the two — at 0.18 it
+/// silenced the cutoff ring but also everything above ~500 Hz over a long
+/// pipe (−74 dB at 1 kHz: the entire rasp band). The biharmonic stencil
+/// damps ∝ sin⁴(kΔx/2): at 0.002 the cutoff mode dies in ~0.7 ms while
+/// 2 kHz loses ~1 dB over the full pipe. Stability: 16ν < 1.
+const PIPE_HYPERVISC: f64 = 0.002;
 /// Exhaust pipes run hot; cells cool gently toward this, not ambient.
 const PIPE_WALL_TEMP: f64 = 500.0;
 const PIPE_COOL_RATE: f64 = 2.0;
@@ -181,8 +189,11 @@ impl Pipe {
         let dx = length / cells_n as f64;
         let area = std::f64::consts::PI / 4.0 * diameter * diameter;
         Ok(Self {
-            cells: (0..cells_n).map(|_| Volume::new_ambient(area * dx)).collect(),
+            cells: (0..cells_n)
+                .map(|_| Volume::new_ambient(area * dx))
+                .collect(),
             flows: vec![0.0; cells_n + 1],
+            flow_scratch: vec![0.0; cells_n + 1],
             area,
             dx,
             diameter,
@@ -226,7 +237,12 @@ impl Pipe {
     /// what makes primaries and runners quarter-wave resonators. Ends receive
     /// accumulator deltas only (callers apply them); cells are applied here.
     /// Returns the outlet mass flow, kg/s, positive out.
-    pub fn step(&mut self, mut from: Option<&mut Volume>, mut to: Option<&mut Volume>, dt: f64) -> f64 {
+    pub fn step(
+        &mut self,
+        mut from: Option<&mut Volume>,
+        mut to: Option<&mut Volume>,
+        dt: f64,
+    ) -> f64 {
         let n = self.cells.len();
         // Momentum first, from start-of-step pressures: dṁ/dt = A(p_L−p_R)/dx − f·ṁ.
         self.flows[0] = match &from {
@@ -259,13 +275,18 @@ impl Pipe {
             None => 0.0,
         };
 
-        // Smooth grid-scale ripple out of the interior faces (see PIPE_VISCOSITY).
+        // Damp grid-scale ripple out of the interior faces (see PIPE_HYPERVISC).
+        // Biharmonic stencil (1,−4,6,−4,1) on the start-of-substep flows;
+        // out-of-range neighbors clamp to the boundary face (zero-gradient).
         if n >= 2 {
-            let mut prev = self.flows[0];
+            self.flow_scratch.copy_from_slice(&self.flows);
+            let old = &self.flow_scratch;
+            let at = |i: isize| old[i.clamp(0, n as isize) as usize];
             for i in 1..n {
-                let cur = self.flows[i];
-                self.flows[i] = cur + PIPE_VISCOSITY * (prev - 2.0 * cur + self.flows[i + 1]);
-                prev = cur;
+                let i_ = i as isize;
+                let lap4 = at(i_ - 2) - 4.0 * at(i_ - 1) + 6.0 * at(i_) - 4.0 * at(i_ + 1)
+                    + at(i_ + 2);
+                self.flows[i] -= PIPE_HYPERVISC * lap4;
             }
         }
 
@@ -418,6 +439,9 @@ mod tests {
         }
         assert!((a.mass + b.mass - m0).abs() < 1e-12);
         assert!((a.energy + b.energy - e0).abs() < 1e-6);
-        assert!((a.pressure() - b.pressure()).abs() < 2000.0, "pressures equalize");
+        assert!(
+            (a.pressure() - b.pressure()).abs() < 2000.0,
+            "pressures equalize"
+        );
     }
 }

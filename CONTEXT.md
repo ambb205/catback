@@ -38,7 +38,7 @@ The per-cylinder intake Pipe from the plenum to the intake valve (closed end).
 _Avoid_: intake tract
 
 **Muffler**:
-An expansion-chamber Volume plus exit tailpipe Pipe at the end of an Exhaust Bank. Reflects pulse energy by area mismatch; its absorption models packing that damps the rest.
+An expansion-chamber Volume plus exit tailpipe Pipe at the end of an Exhaust Bank. Reflects pulse energy by area mismatch. Its `absorption` config is reserved for a future non-reflective packing model; it must not be simulated as extra tailpipe flow resistance.
 _Avoid_: silencer
 
 **Exhaust Bank**:

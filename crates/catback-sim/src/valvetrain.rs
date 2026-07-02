@@ -67,6 +67,9 @@ mod tests {
         assert_eq!(v.area(650.0f64.to_radians()), 0.0);
         let mid = v.area(470.0f64.to_radians());
         assert!(mid > v.area(360.0f64.to_radians()));
-        assert!(mid > 0.5e-3, "mid-window area should be near full lift: {mid}");
+        assert!(
+            mid > 0.5e-3,
+            "mid-window area should be near full lift: {mid}"
+        );
     }
 }

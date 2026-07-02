@@ -241,7 +241,8 @@ pub fn load_ir_wav(path: &std::path::Path, target_rate: u32) -> Result<Vec<f32>,
     const MAX_SECONDS: usize = 2;
     /// Imposed decay, dB per second (keeps early reflections, kills ring).
     const TAIL_DECAY_DB_PER_S: f32 = 90.0;
-    let mut reader = hound::WavReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut reader =
+        hound::WavReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let spec = reader.spec();
     let channels = spec.channels.max(1) as usize;
 

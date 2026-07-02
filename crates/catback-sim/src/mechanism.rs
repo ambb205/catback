@@ -79,7 +79,11 @@ impl CrankSlider {
                 .iter()
                 .map(|c| wrap(c.fire_deg.to_radians(), CYCLE))
                 .collect(),
-            bank: cfg.cylinders.iter().map(|c| c.bank_deg.to_radians()).collect(),
+            bank: cfg
+                .cylinders
+                .iter()
+                .map(|c| c.bank_deg.to_radians())
+                .collect(),
         })
     }
 
@@ -124,7 +128,12 @@ impl Mechanism for CrankSlider {
             crank_r: self.crank_r,
             rod: self.rod,
             bore: self.bore,
-            cylinders: self.bank.iter().zip(&self.fire).map(|(&b, &f)| (b, f)).collect(),
+            cylinders: self
+                .bank
+                .iter()
+                .zip(&self.fire)
+                .map(|(&b, &f)| (b, f))
+                .collect(),
         }
     }
 }
