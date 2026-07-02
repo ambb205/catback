@@ -203,6 +203,12 @@ pub struct Engine {
     inertia: f64,
     fric_const: f64,
     fric_visc: f64,
+    /// Chen–Flynn load friction (Nm/bar of peak cylinder pressure).
+    fric_load: f64,
+    /// Per-chamber running peak gauge pressure over the current cycle (Pa).
+    peak_cur: Vec<f64>,
+    /// Mean per-chamber cycle-peak pressure, EMA ≈ 2 cycles (bar gauge).
+    p_peak_ema_bar: f64,
     starter_torque: f64,
     starter_max: f64,
     rev_limit_rpm: f64,
@@ -377,6 +383,9 @@ impl Engine {
             inertia: cfg.crank.inertia_kgm2,
             fric_const: cfg.crank.friction_constant_nm,
             fric_visc: cfg.crank.friction_viscous_nms,
+            fric_load: cfg.crank.friction_load_nm_per_bar,
+            peak_cur: vec![0.0; n],
+            p_peak_ema_bar: 0.0,
             starter_torque: cfg.starter.torque_nm,
             starter_max: cfg.starter.max_rpm * TAU / 60.0,
             rev_limit_rpm: cfg.ignition.rev_limit_rpm,
@@ -426,6 +435,11 @@ impl Engine {
     /// (fuel kg, air kg = mass − fuel) in the plenum, for tests/telemetry.
     pub fn plenum_mix(&self) -> (f64, f64) {
         (self.plenum.fuel, self.plenum.mass - self.plenum.fuel)
+    }
+
+    /// Current Chen–Flynn load-friction torque, Nm (tests/telemetry).
+    pub fn friction_load_nm(&self) -> f64 {
+        self.fric_load * self.p_peak_ema_bar
     }
 
     /// Move the crank to its post-integration state and apply piston work on
@@ -597,6 +611,14 @@ impl Engine {
             if t > WALL_TEMP {
                 ch.add_heat(-CHAMBER_COOL_RATE * ch.mass * gas::CV * (t - WALL_TEMP) * dt);
             }
+            // Track this cycle's peak pressure; fold into the EMA at cycle end
+            // (phi_prev is wrapped, so crossing CYCLE marks a completed cycle).
+            self.peak_cur[i] = self.peak_cur[i].max(ch.pressure() - P_ATM);
+            if phi >= CYCLE {
+                let peak_bar = self.peak_cur[i] / 1e5;
+                self.p_peak_ema_bar += (peak_bar - self.p_peak_ema_bar) * 0.4;
+                self.peak_cur[i] = 0.0;
+            }
         }
         // Intercooler: the charge cools toward ambient at the configured
         // effectiveness, then applies with the other plena.
@@ -627,7 +649,9 @@ impl Engine {
         }
         // tanh gives friction a smooth sign so the crank can settle at rest.
         let smooth_sign = (self.omega * 2.0).tanh();
-        let t_friction = self.fric_const * smooth_sign + self.fric_visc * self.omega;
+        let t_friction = self.fric_const * smooth_sign
+            + self.fric_visc * self.omega
+            + self.fric_load * self.p_peak_ema_bar * smooth_sign;
         let t_starter = if self.inputs.starter && self.omega < self.starter_max {
             self.starter_torque
         } else {

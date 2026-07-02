@@ -82,6 +82,11 @@ pub struct CrankConfig {
     pub inertia_kgm2: f64,
     pub friction_constant_nm: f64,
     pub friction_viscous_nms: f64,
+    /// Chen–Flynn-style load friction: Nm of extra crank friction per bar of
+    /// peak cylinder pressure (mean across chambers, EMA'd). 0 disables.
+    /// Under boost this is what makes mechanical losses grow with load.
+    #[serde(default)]
+    pub friction_load_nm_per_bar: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

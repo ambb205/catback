@@ -38,6 +38,39 @@ fn plenum_mixture_approaches_config_afr() {
 }
 
 #[test]
+fn friction_grows_with_cylinder_pressure() {
+    // Same engine, same speed, wide-open vs closed throttle: peak cylinder
+    // pressure differs hugely, so the load-friction term must too.
+    let mut cfg = EngineConfig::load(std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../engines/i4_commuter.ron"
+    )))
+    .unwrap();
+    cfg.crank.friction_load_nm_per_bar = 0.2;
+    let mut e = Engine::from_config(&cfg).unwrap();
+    e.inputs.ignition = true;
+    // Motor it externally at fixed speed, throttle open then closed.
+    let mut spin = |e: &mut Engine, throttle: f64| -> f64 {
+        e.inputs.throttle = throttle;
+        let (mut th, om) = (0.0, 300.0);
+        let mut last = 0.0;
+        for _ in 0..48_000 {
+            e.set_crank(th, om);
+            let _ = e.step_gas(DT);
+            th = (th + om * DT) % (2.0 * std::f64::consts::TAU);
+            last = e.friction_load_nm();
+        }
+        last
+    };
+    let open = spin(&mut e, 1.0);
+    let closed = spin(&mut e, 0.0);
+    assert!(
+        open > closed * 1.5,
+        "WOT peaks must cost more: {open} vs {closed}"
+    );
+}
+
+#[test]
 fn gauges_carry_fuel_block() {
     let cfg = EngineConfig::load(std::path::Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),

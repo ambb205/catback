@@ -22,6 +22,7 @@ EngineConfig(
         inertia_kgm2: 0.32,
         friction_constant_nm: 7.0,
         friction_viscous_nms: 0.05,
+        friction_load_nm_per_bar: 0.12,
     ),
     valvetrain: (
         intake: (
