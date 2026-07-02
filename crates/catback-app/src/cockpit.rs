@@ -52,7 +52,11 @@ pub fn draw(
     };
     let rpm_max = ((rev_limit * 1.2) / 1000.0).ceil() * 1000.0;
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(BG).inner_margin(egui::Margin::same(14)))
+        .frame(
+            egui::Frame::NONE
+                .fill(BG)
+                .inner_margin(egui::Margin::same(14)),
+        )
         .show(root, |ui| {
             header(ui, snap, status);
             ui.add_space(10.0);
@@ -61,9 +65,36 @@ pub fn draw(
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        gauge(ui, 240.0, "ENGINE SPEED", "RPM", snap.gauges.rpm, 0.0, rpm_max, Some(rev_limit));
-                        gauge(ui, 180.0, "MANIFOLD PRESSURE", "KPA", snap.gauges.map_kpa, 0.0, 110.0, None);
-                        gauge(ui, 180.0, "TORQUE", "NM", snap.gauges.torque_nm, -0.25 * torque_scale, torque_scale, None);
+                        gauge(
+                            ui,
+                            240.0,
+                            "ENGINE SPEED",
+                            "RPM",
+                            snap.gauges.rpm,
+                            0.0,
+                            rpm_max,
+                            Some(rev_limit),
+                        );
+                        gauge(
+                            ui,
+                            180.0,
+                            "MANIFOLD PRESSURE",
+                            "KPA",
+                            snap.gauges.map_kpa,
+                            0.0,
+                            110.0,
+                            None,
+                        );
+                        gauge(
+                            ui,
+                            180.0,
+                            "TORQUE",
+                            "NM",
+                            snap.gauges.torque_nm,
+                            -0.25 * torque_scale,
+                            torque_scale,
+                            None,
+                        );
                     });
                     ui.add_space(10.0);
                     side_panel(ui, snap, controls);
@@ -165,7 +196,10 @@ fn engine_view(ui: &mut Ui, size: Vec2, snap: &UiSnapshot, theta: f64) {
             let head = seat - axis * (l * bore_px * 0.2 + 2.0);
             p.line_segment([head, head + axis * (bore_px * 0.2)], Stroke::new(2.0, col));
             p.line_segment(
-                [head - perp * (bore_px * 0.09), head + perp * (bore_px * 0.09)],
+                [
+                    head - perp * (bore_px * 0.09),
+                    head + perp * (bore_px * 0.09),
+                ],
                 Stroke::new(3.0, col),
             );
         }
@@ -299,9 +333,7 @@ fn heat_color(t_k: f32) -> Color32 {
 /// visibly travel down the strip.
 fn pressure_tint(c: Color32, p_pa: f32) -> Color32 {
     let f = ((p_pa / 101_325.0 - 1.0) * 2.0).clamp(-0.4, 0.9);
-    let mix = |ch: u8, toward: f32| -> u8 {
-        (ch as f32 + (toward - ch as f32) * f.abs()) as u8
-    };
+    let mix = |ch: u8, toward: f32| -> u8 { (ch as f32 + (toward - ch as f32) * f.abs()) as u8 };
     if f >= 0.0 {
         Color32::from_rgb(mix(c.r(), 255.0), mix(c.g(), 255.0), mix(c.b(), 255.0))
     } else {
@@ -403,13 +435,19 @@ fn side_panel(ui: &mut Ui, snap: &UiSnapshot, controls: &mut Controls) {
 }
 
 fn mono(text: &str, size: f32, color: Color32) -> egui::RichText {
-    egui::RichText::new(text).font(FontId::monospace(size)).color(color)
+    egui::RichText::new(text)
+        .font(FontId::monospace(size))
+        .color(color)
 }
 
 fn led(ui: &mut Ui, on: bool, label: &str) {
     ui.horizontal(|ui| {
         let (resp, p) = ui.allocate_painter(vec2(18.0, 18.0), Sense::hover());
-        let color = if on { NEEDLE } else { Color32::from_rgb(45, 22, 22) };
+        let color = if on {
+            NEEDLE
+        } else {
+            Color32::from_rgb(45, 22, 22)
+        };
         p.circle_filled(resp.rect.center(), 6.0, color);
         if on {
             p.circle_stroke(resp.rect.center(), 8.0, Stroke::new(1.0, NEEDLE));
@@ -455,7 +493,11 @@ fn gauge(
         let t = i as f32 / ticks as f32;
         let v = min + t as f64 * (max - min);
         let major = i % 2 == 0;
-        let col = if redline.is_some_and(|rl| v >= rl) { WARN } else { TEXT };
+        let col = if redline.is_some_and(|rl| v >= rl) {
+            WARN
+        } else {
+            TEXT
+        };
         let a = ang(t);
         let inner = if major { 0.80 } else { 0.87 };
         p.line_segment(

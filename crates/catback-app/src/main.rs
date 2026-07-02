@@ -71,7 +71,10 @@ fn build_chain(cfg: &EngineConfig, engine_path: &Path) -> (ExhaustChain, String)
     let params = params_from(cfg);
     let a = &cfg.audio;
     let Some(rel) = &a.impulse_response else {
-        return (ExhaustChain::new(SIM_RATE, params, None), "dry (no IR)".into());
+        return (
+            ExhaustChain::new(SIM_RATE, params, None),
+            "dry (no IR)".into(),
+        );
     };
     let candidate = PathBuf::from(rel);
     let path = if candidate.is_file() {
@@ -85,8 +88,15 @@ fn build_chain(cfg: &EngineConfig, engine_path: &Path) -> (ExhaustChain, String)
     };
     match catback_audio::load_ir_wav(&path, SIM_RATE) {
         Ok(ir) => {
-            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            (ExhaustChain::new(SIM_RATE, params, Some(&ir)), format!("IR: {name}"))
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            (
+                ExhaustChain::new(SIM_RATE, params, Some(&ir)),
+                format!("IR: {name}"),
+            )
         }
         Err(e) => (
             ExhaustChain::new(SIM_RATE, params, None),
@@ -102,17 +112,22 @@ impl App {
             .nth(1)
             .map(PathBuf::from)
             .unwrap_or_else(|| dir.join("thumper.ron"));
-        let cfg = EngineConfig::load(&path)
-            .map_err(|e| anyhow!("{}: {e}", path.display()))?;
+        let cfg = EngineConfig::load(&path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
         let engine = Engine::from_config(&cfg).map_err(|e| anyhow!(e))?;
         let name = engine.name.clone();
         let (chain, chain_note) = build_chain(&cfg, &path);
 
-        let (audio, producer) =
-            catback_audio::start(4096, SIM_RATE).map_err(|e| anyhow!(e))?;
+        let (audio, producer) = catback_audio::start(4096, SIM_RATE).map_err(|e| anyhow!(e))?;
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Mutex::new(UiSnapshot::default()));
-        sim_thread::spawn(engine, chain, producer, audio.sample_rate, rx, shared.clone());
+        sim_thread::spawn(
+            engine,
+            chain,
+            producer,
+            audio.sample_rate,
+            rx,
+            shared.clone(),
+        );
         let (watcher, watch_rx) = hotreload::watch(&dir).context("watch engines dir")?;
 
         let mut controls = Controls::default();
@@ -171,7 +186,9 @@ impl App {
             self.controls.ignition = !self.controls.ignition;
         }
 
-        let _ = self.tx.send(Command::Throttle(self.controls.throttle as f64));
+        let _ = self
+            .tx
+            .send(Command::Throttle(self.controls.throttle as f64));
         let _ = self.tx.send(Command::Starter(self.controls.starter));
         let _ = self.tx.send(Command::Ignition(self.controls.ignition));
         let _ = self.tx.send(Command::Dyno(self.controls.dyno as f64));
@@ -200,7 +217,11 @@ impl eframe::App for App {
         let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64;
         self.anim_theta = catback_sim::wrap(self.anim_theta + snap.view.omega * dt, cycle);
         let diff = (snap.view.theta - self.anim_theta).rem_euclid(cycle);
-        let signed = if diff > cycle / 2.0 { diff - cycle } else { diff };
+        let signed = if diff > cycle / 2.0 {
+            diff - cycle
+        } else {
+            diff
+        };
         self.anim_theta = catback_sim::wrap(self.anim_theta + signed * 0.15, cycle);
 
         cockpit::draw(
