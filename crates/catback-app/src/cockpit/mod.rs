@@ -1,6 +1,7 @@
 //! The cockpit: custom-painted retro gauges, LEDs and oscilloscope on egui.
 
 mod engine2d;
+mod engine3d;
 mod gauges;
 mod panels;
 mod plots;
