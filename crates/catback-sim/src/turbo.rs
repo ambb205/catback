@@ -38,6 +38,13 @@ const BOV_SLEW: f64 = 40.0;
 /// Hard overspeed clamp headroom; hitting it in a harness is a failure
 /// (the wastegate must prevent it).
 const OVERSPEED: f64 = 1.05;
+/// The whine key's flow normalization, as a fraction of flow_max. flow_max
+/// carries ~3x headroom over what an engine ever consumes (map-droop
+/// tuning), so raw flow/flow_max plateaus near 0.3 and load² crushed the
+/// whine ~50 dB below audibility for every engine (found by ear at the
+/// turbo-phase gate). An engine at full boost pulls ~a third of flow_max;
+/// that operating point should read as load ≈ 1.
+const LOAD_FLOW_FRAC: f64 = 0.35;
 
 pub struct Turbo {
     // Shaft.
@@ -118,11 +125,13 @@ impl Turbo {
         self.omega_max * 60.0 / TAU
     }
 
-    /// Whine key, 0..1: spin × forward flow. Collapses to 0 during surge
-    /// backflow, which is what amplitude-modulates the whine into flutter.
+    /// Whine key, 0..1: spin × forward flow (normalized to the realistic
+    /// operating fraction of the map, LOAD_FLOW_FRAC). Collapses to 0 during
+    /// surge backflow, which is what amplitude-modulates the whine into
+    /// flutter.
     pub fn load(&self) -> f64 {
         (self.omega / self.omega_max).clamp(0.0, 1.0)
-            * (self.compressor_flow.max(0.0) / self.flow_max).clamp(0.0, 1.0)
+            * (self.compressor_flow.max(0.0) / (LOAD_FLOW_FRAC * self.flow_max)).clamp(0.0, 1.0)
     }
 
     pub fn bov_is_recirc(&self) -> bool {

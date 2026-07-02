@@ -47,6 +47,7 @@ fn main() {
     let mut t = 0.0f64;
     let mut t_boost = f64::NAN;
     let mut shaft_peak = 0.0f64;
+    let mut load_peak = 0.0f64;
     let mut boost_tail = Vec::new(); // last second of the WOT hold
     let wall = std::time::Instant::now();
     while t < 6.0 {
@@ -54,6 +55,7 @@ fn main() {
         t += DT;
         let ts = pt.engine.turbo_state().unwrap();
         shaft_peak = shaft_peak.max(ts.shaft_rpm);
+        load_peak = load_peak.max(ts.load);
         if t_boost.is_nan() && ts.boost_kpa >= 0.9 * target {
             t_boost = t;
         }
@@ -84,6 +86,7 @@ fn main() {
         "  shaft peak: {shaft_peak:7.0} rpm (max {:.0})",
         turbo_cfg.shaft.rpm_max
     );
+    println!("  whine-key load peak: {load_peak:.2} (whine is knob x load^2)");
     println!("  lift: vent+surge peak {vent_peak:.3} kg/s, boost at +0.8s {boost_after:5.1} kPa");
     println!("  compute RT/DT = {rt:.2}");
 
@@ -99,6 +102,11 @@ fn main() {
     assert!(
         shaft_peak <= turbo_cfg.shaft.rpm_max * 1.04,
         "shaft grazed the overspeed clamp — wastegate too small"
+    );
+    assert!(
+        load_peak > 0.6,
+        "whine key must approach 1 at full boost (got {load_peak:.2}) — its \
+         normalization has drifted from the map tuning again"
     );
     assert!(
         vent_peak > 0.02,
