@@ -199,7 +199,7 @@ pub(crate) fn combustion_panel(ui: &mut Ui, snap: &UiSnapshot, w: f32) {
             let pk = p_bar.iter().copied().fold(f32::MIN, f32::max);
             plot_line(
                 ui,
-                vec2(w, 52.0),
+                vec2(w, 48.0),
                 &PlotSpec {
                     label: "P(θ)",
                     unit: "BAR",
@@ -218,7 +218,7 @@ pub(crate) fn combustion_panel(ui: &mut Ui, snap: &UiSnapshot, w: f32) {
                 .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
             plot_xy(
                 ui,
-                vec2(w, 64.0),
+                vec2(w, 56.0),
                 &PlotSpec {
                     label: "PV",
                     unit: "CC·BAR",
@@ -234,7 +234,7 @@ pub(crate) fn combustion_panel(ui: &mut Ui, snap: &UiSnapshot, w: f32) {
             );
             plot_line(
                 ui,
-                vec2(w, 52.0),
+                vec2(w, 48.0),
                 &PlotSpec {
                     label: "τ(θ)",
                     unit: "NM",

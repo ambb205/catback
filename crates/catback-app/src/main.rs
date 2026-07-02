@@ -18,8 +18,12 @@ use std::time::{Duration, Instant};
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 780.0])
+            .with_inner_size([1600.0, 900.0])
+            .with_min_inner_size([1200.0, 720.0])
             .with_title("CATBACK // ENGINE SIMULATOR"),
+        // The 3D engine view renders with depth testing through a glow paint
+        // callback; eframe allocates no depth buffer unless asked.
+        depth_buffer: 24,
         ..Default::default()
     };
     eframe::run_native(

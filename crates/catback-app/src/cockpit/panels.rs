@@ -25,62 +25,64 @@ pub(crate) fn header(ui: &mut Ui, snap: &UiSnapshot, status: &str) {
     });
 }
 
-pub(crate) fn side_panel(ui: &mut Ui, snap: &UiSnapshot, controls: &mut Controls) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            led(ui, snap.gauges.ignition, "IGNITION");
-            led(ui, snap.gauges.starter, "STARTER");
+/// Right column: LEDs, pedals/dyno, gear + assists, key hints.
+pub(crate) fn controls_column(ui: &mut Ui, snap: &UiSnapshot, controls: &mut Controls) {
+    led(ui, snap.gauges.ignition, "IGNITION");
+    led(ui, snap.gauges.starter, "STARTER");
+    ui.add_space(10.0);
+    bar(ui, "THROTTLE", snap.gauges.throttle as f32, CYAN);
+    match &snap.drive {
+        Some(d) => {
+            bar(ui, "CLUTCH", d.clutch as f32, ACCENT);
+            bar(ui, "BRAKE", d.brake as f32, NEEDLE);
             ui.add_space(10.0);
-            bar(ui, "THROTTLE", snap.gauges.throttle as f32, CYAN);
-            match &snap.drive {
-                Some(d) => {
-                    bar(ui, "CLUTCH", d.clutch as f32, ACCENT);
-                    bar(ui, "BRAKE", d.brake as f32, NEEDLE);
-                    ui.add_space(10.0);
-                    for hint in [
-                        "[W] THROTTLE   [C] CLUTCH",
-                        "[SPACE] BRAKE  [R] RESET",
-                        "[X]/[Z] SHIFT  [1-6] [N] GEAR",
-                        "[S] STARTER    [I] IGNITION",
-                        "[G] RIG: TO DYNO",
-                    ] {
-                        ui.label(mono(hint, 12.0, DIM));
-                    }
-                }
-                None => {
-                    bar(ui, "DYNO LOAD", controls.dyno / 60.0, ACCENT);
-                    ui.add_space(6.0);
-                    ui.spacing_mut().slider_width = 160.0;
-                    ui.add_enabled(
-                        !controls.dyno_hold,
-                        egui::Slider::new(&mut controls.dyno, 0.0..=60.0)
-                            .text(mono("NM", 11.0, DIM)),
-                    );
-                    ui.checkbox(&mut controls.dyno_hold, mono("HOLD RPM", 11.0, DIM));
-                    if controls.dyno_hold {
-                        let max = (snap.gauges.rev_limit_rpm as f32).max(1000.0);
-                        ui.add(
-                            egui::Slider::new(&mut controls.dyno_rpm, 500.0..=max)
-                                .text(mono("RPM", 11.0, DIM)),
-                        );
-                    }
-                    ui.add_space(14.0);
-                    for hint in ["[W]  THROTTLE", "[S]  STARTER (HOLD)", "[I]  IGNITION"] {
-                        ui.label(mono(hint, 12.0, DIM));
-                    }
-                    if snap.can_toggle_rig {
-                        ui.label(mono("[G]  RIG: TO CAR", 12.0, DIM));
-                    }
-                }
+            ui.horizontal(|ui| {
+                gear_panel(ui, d);
+                ui.add_space(10.0);
+                assists_panel(ui, controls);
+            });
+            ui.add_space(10.0);
+            for hint in [
+                "[W] THROTTLE   [C] CLUTCH",
+                "[SPACE] BRAKE  [R] RESET",
+                "[X]/[Z] SHIFT  [1-6] [N] GEAR",
+                "[S] STARTER    [I] IGNITION",
+                "[G] RIG: TO DYNO",
+                "[V] VIEW 3D/2D",
+            ] {
+                ui.label(mono(hint, 12.0, DIM));
             }
-        });
-        if let Some(d) = &snap.drive {
-            ui.add_space(14.0);
-            gear_panel(ui, d);
-            ui.add_space(14.0);
-            assists_panel(ui, controls);
         }
-    });
+        None => {
+            bar(ui, "DYNO LOAD", controls.dyno / 60.0, ACCENT);
+            ui.add_space(6.0);
+            ui.spacing_mut().slider_width = 160.0;
+            ui.add_enabled(
+                !controls.dyno_hold,
+                egui::Slider::new(&mut controls.dyno, 0.0..=60.0).text(mono("NM", 11.0, DIM)),
+            );
+            ui.checkbox(&mut controls.dyno_hold, mono("HOLD RPM", 11.0, DIM));
+            if controls.dyno_hold {
+                let max = (snap.gauges.rev_limit_rpm as f32).max(1000.0);
+                ui.add(
+                    egui::Slider::new(&mut controls.dyno_rpm, 500.0..=max)
+                        .text(mono("RPM", 11.0, DIM)),
+                );
+            }
+            ui.add_space(14.0);
+            for hint in [
+                "[W]  THROTTLE",
+                "[S]  STARTER (HOLD)",
+                "[I]  IGNITION",
+                "[V]  VIEW 3D/2D",
+            ] {
+                ui.label(mono(hint, 12.0, DIM));
+            }
+            if snap.can_toggle_rig {
+                ui.label(mono("[G]  RIG: TO CAR", 12.0, DIM));
+            }
+        }
+    }
 }
 
 /// Big gear letter plus the clutch-slip lamp.

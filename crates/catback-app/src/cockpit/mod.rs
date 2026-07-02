@@ -8,7 +8,7 @@ mod plots;
 use crate::driver::AssistToggles;
 use crate::sim_thread::UiSnapshot;
 use catback_audio::AudioParams;
-use egui::{vec2, Color32, FontId, Ui};
+use egui::{vec2, Color32, FontId, Ui, Vec2};
 
 pub(crate) const BG: Color32 = Color32::from_rgb(11, 11, 14);
 pub(crate) const PANEL: Color32 = Color32::from_rgb(18, 18, 23);
@@ -89,85 +89,125 @@ pub fn draw(
         )
         .show(root, |ui| {
             panels::header(ui, snap, status);
-            ui.add_space(10.0);
+            ui.add_space(8.0);
+            let avail = ui.available_size();
+            let gap = 10.0;
+            let bottom_h = 240.0;
+            let main_h = (avail.y - bottom_h - gap).max(320.0);
+            let left_w = avail.x * 0.24;
+            let center_w = avail.x * 0.44;
             ui.horizontal(|ui| {
-                engine2d::engine_view(ui, vec2(440.0, 440.0), snap, anim_theta, turbo_spin);
-                ui.add_space(8.0);
+                ui.set_height(main_h);
                 ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        let driving = snap.drive.is_some();
-                        let (big, small) = if driving {
-                            (220.0, 150.0)
-                        } else {
-                            (240.0, 180.0)
-                        };
-                        gauges::gauge(
-                            ui,
-                            big,
-                            "ENGINE SPEED",
-                            "RPM",
-                            snap.gauges.rpm,
-                            0.0,
-                            rpm_max,
-                            Some(rev_limit),
-                        );
-                        if let Some(d) = &snap.drive {
-                            gauges::gauge(ui, big, "ROAD SPEED", "KM/H", d.speed_kmh, 0.0, 300.0, None);
-                        }
-                        // The MAP gauge IS the driver's boost gauge on a
-                        // turbo engine: vacuum at idle, boost under load —
-                        // only its range widens.
-                        let map_max = if snap.gauges.turbo.is_some() {
-                            250.0
-                        } else {
-                            110.0
-                        };
-                        gauges::gauge(
-                            ui,
-                            small,
-                            "MANIFOLD PRESSURE",
-                            "KPA",
-                            snap.gauges.map_kpa,
-                            0.0,
-                            map_max,
-                            None,
-                        );
-                        gauges::gauge(
-                            ui,
-                            small,
-                            "TORQUE",
-                            "NM",
-                            snap.gauges.torque_nm,
-                            -0.25 * torque_scale,
-                            torque_scale,
-                            None,
-                        );
-                        if let Some(t) = &snap.gauges.turbo {
-                            gauges::gauge(
-                                ui,
-                                small,
-                                "TURBO",
-                                "KRPM",
-                                t.shaft_rpm / 1000.0,
-                                0.0,
-                                (t.shaft_rpm_max / 1000.0).ceil().max(1.0),
-                                Some(t.shaft_rpm_max / 1000.0),
-                            );
-                        }
-                    });
-                    ui.add_space(10.0);
-                    panels::side_panel(ui, snap, controls);
+                    ui.set_width(left_w);
+                    gauge_column(ui, snap, left_w, main_h, rpm_max, rev_limit, torque_scale);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(center_w);
+                    hero(ui, vec2(center_w, main_h), snap, state, anim_theta, turbo_spin);
+                });
+                ui.vertical(|ui| {
+                    panels::controls_column(ui, snap, controls);
                 });
             });
-            ui.add_space(10.0);
+            ui.add_space(gap * 0.5);
             ui.horizontal(|ui| {
-                let scope_w = (ui.available_width() - 866.0).max(300.0);
-                plots::scope(ui, &snap.scope, scope_w, 150.0);
-                plots::combustion_panel(ui, snap, 250.0);
-                plots::dyno_panel(ui, &mut state.dyno, rev_limit, 300.0, 120.0);
+                let (combustion_w, dyno_w, audio_w) = (240.0, 300.0, 220.0);
+                let scope_w =
+                    (ui.available_width() - combustion_w - dyno_w - audio_w - 3.0 * gap).max(240.0);
+                plots::scope(ui, &snap.scope, scope_w, bottom_h - 14.0);
+                plots::combustion_panel(ui, snap, combustion_w);
+                plots::dyno_panel(ui, &mut state.dyno, rev_limit, dyno_w, bottom_h - 54.0);
                 panels::audio_panel(ui, controls, &snap.mic_label);
             });
         });
+}
+
+/// Left column: RPM big, road speed when driving, then the small pairs.
+fn gauge_column(
+    ui: &mut Ui,
+    snap: &UiSnapshot,
+    w: f32,
+    h: f32,
+    rpm_max: f64,
+    rev_limit: f64,
+    torque_scale: f64,
+) {
+    let driving = snap.drive.is_some();
+    let big = if driving {
+        (w * 0.72).min(h * 0.34)
+    } else {
+        (w * 0.96).min(h * 0.46)
+    };
+    let small = (w * 0.47).min(h * 0.24);
+    gauges::gauge(
+        ui,
+        big,
+        "ENGINE SPEED",
+        "RPM",
+        snap.gauges.rpm,
+        0.0,
+        rpm_max,
+        Some(rev_limit),
+    );
+    if let Some(d) = &snap.drive {
+        gauges::gauge(ui, big, "ROAD SPEED", "KM/H", d.speed_kmh, 0.0, 300.0, None);
+    }
+    ui.horizontal(|ui| {
+        // The MAP gauge IS the driver's boost gauge on a turbo engine:
+        // vacuum at idle, boost under load — only its range widens.
+        let map_max = if snap.gauges.turbo.is_some() {
+            250.0
+        } else {
+            110.0
+        };
+        gauges::gauge(
+            ui,
+            small,
+            "MANIFOLD PRESSURE",
+            "KPA",
+            snap.gauges.map_kpa,
+            0.0,
+            map_max,
+            None,
+        );
+        gauges::gauge(
+            ui,
+            small,
+            "TORQUE",
+            "NM",
+            snap.gauges.torque_nm,
+            -0.25 * torque_scale,
+            torque_scale,
+            None,
+        );
+    });
+    if let Some(t) = &snap.gauges.turbo {
+        gauges::gauge(
+            ui,
+            small,
+            "TURBO",
+            "KRPM",
+            t.shaft_rpm / 1000.0,
+            0.0,
+            (t.shaft_rpm_max / 1000.0).ceil().max(1.0),
+            Some(t.shaft_rpm_max / 1000.0),
+        );
+    }
+}
+
+/// Center hero: the engine view. Task 9 makes this dispatch 3D-with-fallback;
+/// until then it hosts the 2D cross-section at hero size.
+fn hero(
+    ui: &mut Ui,
+    size: Vec2,
+    snap: &UiSnapshot,
+    state: &mut CockpitState,
+    anim_theta: f64,
+    turbo_spin: f64,
+) {
+    let _ = state;
+    engine2d::engine_view(ui, size, snap, anim_theta, turbo_spin);
 }
 
 pub(crate) fn mono(text: &str, size: f32, color: Color32) -> egui::RichText {
