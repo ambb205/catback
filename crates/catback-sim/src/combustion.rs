@@ -20,6 +20,8 @@ pub struct Combustion {
     ofr: f64,
     rev_limit: f64,
     burns: Vec<Option<Burn>>,
+    /// Equivalence ratio at chamber 0's most recent spark (telemetry).
+    last_phi: f64,
     /// xorshift64* state; fixed seed keeps runs reproducible.
     rng: u64,
 }
@@ -41,6 +43,9 @@ const SIGMA_BASE: f64 = 0.03;
 const SIGMA_DILUTION: f64 = 0.4;
 const MISFIRE_FRESH_FRAC: f64 = 0.18;
 const MISFIRE_CHANCE: f64 = 0.4;
+/// Ange's ignition window: equivalence ratios outside this refuse to light.
+const PHI_MIN: f64 = 0.5;
+const PHI_MAX: f64 = 1.9;
 
 impl Combustion {
     pub fn new(ign: &IgnitionConfig, fuel: &FuelConfig, chambers: usize) -> Self {
@@ -52,8 +57,14 @@ impl Combustion {
             ofr: crate::gas::ofr_stoich(fuel.afr),
             rev_limit: ign.rev_limit_rpm * TAU / 60.0,
             burns: (0..chambers).map(|_| None).collect(),
+            last_phi: 1.0,
             rng: 0x9E37_79B9_7F4A_7C15,
         }
+    }
+
+    /// Equivalence ratio at chamber 0's most recent spark.
+    pub fn last_phi(&self) -> f64 {
+        self.last_phi
     }
 
     fn rand_unit(&mut self) -> f64 {
@@ -89,8 +100,16 @@ impl Combustion {
                 let charge_frac =
                     (chamber.fuel * (1.0 + self.afr) / chamber.mass).clamp(0.0, 1.0);
                 let dilution = (DILUTION_KNEE - charge_frac).max(0.0);
-                if charge_frac < MISFIRE_FRESH_FRAC && self.rand_unit() < MISFIRE_CHANCE {
-                    // Too dilute to light: the charge passes to the exhaust unburned.
+                let phi_eq = (chamber.fuel / chamber.o2.max(1e-15)) * self.ofr;
+                if i == 0 {
+                    self.last_phi = phi_eq;
+                }
+                let in_window = (PHI_MIN..=PHI_MAX).contains(&phi_eq);
+                if !in_window
+                    || (charge_frac < MISFIRE_FRESH_FRAC && self.rand_unit() < MISFIRE_CHANCE)
+                {
+                    // Refuses to light (out of window) or misfires: the charge
+                    // passes to the exhaust unburned.
                 } else {
                     let sigma = SIGMA_BASE + SIGMA_DILUTION * dilution;
                     let q_mult = (1.0 + sigma * self.gauss()).clamp(0.15, 1.2);
@@ -110,8 +129,11 @@ impl Combustion {
                 return;
             }
             let x = wiebe(since / burn.dur);
+            // q_mult trims the fuel actually consumed (not the heat per kg):
+            // the same heat distribution as the old model, but a weak cycle's
+            // remainder survives to feed exhaust burble (ADR-0013).
             let dm = (burn.fuel_at_spark * (x - burn.x_prev)).max(0.0);
-            chamber.react(dm, self.ofr, self.q_fuel * burn.q_mult);
+            chamber.react(dm * burn.q_mult, self.ofr, self.q_fuel);
             burn.x_prev = x;
         }
     }
@@ -123,10 +145,76 @@ fn wiebe(x: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use crate::config::{FuelConfig, IgnitionConfig};
+    use crate::gas::{Volume, P_ATM};
+
     #[test]
     fn wiebe_is_a_smooth_ramp() {
         assert!(super::wiebe(0.0) < 1e-9);
         assert!(super::wiebe(1.0) > 0.99);
         assert!(super::wiebe(0.5) > 0.2 && super::wiebe(0.5) < 0.8);
+    }
+
+    fn combustion() -> super::Combustion {
+        super::Combustion::new(
+            &IgnitionConfig {
+                timing_deg_btdc: 20.0,
+                burn_duration_deg: 60.0,
+                rev_limit_rpm: 8000.0,
+            },
+            &FuelConfig {
+                afr: 14.7,
+                lhv_mj_per_kg: 44.0,
+                combustion_efficiency: 0.85,
+            },
+            1,
+        )
+    }
+
+    /// Drive one chamber through a full spark+burn window at fixed omega.
+    fn run_burn(c: &mut super::Combustion, ch: &mut Volume) {
+        let omega = 300.0; // rad/s
+        let dt = 1.0 / 48_000.0;
+        let mut phi = 0.0;
+        for _ in 0..48_000 {
+            let phi_prev = phi;
+            phi += omega * dt;
+            c.step(0, phi_prev, phi, ch, true, omega);
+            ch.apply();
+            // The spark sits near the end of the cycle (CYCLE − advance), so
+            // run half a cycle beyond it to let the whole burn window play out.
+            if phi > 1.5 * crate::mechanism::CYCLE {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn stoich_charge_burns_and_leaves_little_fuel() {
+        let mut c = combustion();
+        let mut ch = Volume::new(3e-4, 10.0 * P_ATM, 700.0);
+        let fuel_frac = 1.0 / (1.0 + 14.7);
+        ch.fuel = ch.mass * fuel_frac;
+        ch.o2 = ch.mass * (1.0 - fuel_frac) * crate::gas::O2_MASS_FRAC_AIR;
+        let e0 = ch.energy;
+        let f0 = ch.fuel;
+        run_burn(&mut c, &mut ch);
+        assert!(ch.energy > e0 * 1.5, "combustion released heat");
+        assert!(ch.fuel < 0.35 * f0, "most fuel consumed (q_mult may trim some)");
+        let phi = c.last_phi();
+        assert!((phi - 1.0).abs() < 0.05, "stoich charge reads phi≈1, got {phi}");
+    }
+
+    #[test]
+    fn out_of_window_mixture_refuses_to_light() {
+        let mut c = combustion();
+        // Absurdly rich: phi far above 1.9.
+        let mut ch = Volume::new(3e-4, 10.0 * P_ATM, 700.0);
+        ch.fuel = 0.5 * ch.mass;
+        ch.o2 = 0.05 * ch.mass;
+        let e0 = ch.energy;
+        run_burn(&mut c, &mut ch);
+        assert!(ch.energy < e0 * 1.05, "no meaningful heat release");
+        assert!(ch.fuel > 0.45 * ch.mass, "charge passes unburned");
     }
 }
