@@ -578,6 +578,7 @@ impl Engine {
         }
 
         // Combustion and wall heat loss.
+        let map_pa = self.plenum.pressure();
         for i in 0..self.chambers.len() {
             let fire = self.mech.fire_angle(i);
             let phi_prev = wrap(theta_prev - fire, CYCLE);
@@ -589,6 +590,7 @@ impl Engine {
                 &mut self.chambers[i],
                 self.inputs.ignition,
                 self.omega,
+                map_pa,
             );
             let ch = &mut self.chambers[i];
             let t = ch.temperature();

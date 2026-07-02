@@ -7,6 +7,15 @@ use std::f64::consts::TAU;
 const WIEBE_A: f64 = 5.0;
 const WIEBE_M: f64 = 2.0;
 
+/// Turbulence knee: flame speed scales with piston speed, so the burn's
+/// crank-angle span rises from short (laminar-ish) at low rpm toward the
+/// configured asymptote. Shared constant, tuned at the harness/ear gate.
+const OMEGA_KNEE: f64 = 1000.0 * TAU / 60.0;
+/// Floor on the rpm term so an idling engine still burns over a real window.
+const RPM_TERM_FLOOR: f64 = 0.05;
+/// Metghalchi–Keck-flavored load exponent: denser charge burns faster.
+const LOAD_EXP: f64 = -0.2;
+
 /// Spark-ignition heat release: a Wiebe burn started when a chamber crosses
 /// its spark angle, converting the fresh charge to heat over `burn_dur`.
 pub struct Combustion {
@@ -67,6 +76,19 @@ impl Combustion {
         self.last_phi
     }
 
+    /// Burn duration (cycle rad) at engine state. The config
+    /// `burn_duration_deg` is the high-rpm, atmospheric-MAP asymptote.
+    pub fn burn_angle(&self, omega: f64, map_pa: f64, dilution: f64) -> f64 {
+        self.burn_dur
+            * (omega / (omega + OMEGA_KNEE)).max(RPM_TERM_FLOOR)
+            * (map_pa / crate::gas::P_ATM).clamp(0.2, 3.0).powf(LOAD_EXP)
+            * (1.0 + 1.2 * dilution)
+    }
+
+    pub fn burn_dur_config(&self) -> f64 {
+        self.burn_dur
+    }
+
     fn rand_unit(&mut self) -> f64 {
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
@@ -89,6 +111,7 @@ impl Combustion {
         chamber: &mut Volume,
         ignition_on: bool,
         omega: f64,
+        map_pa: f64,
     ) {
         let dphi = phi - phi_prev;
         if self.burns[i].is_none() && ignition_on && omega > 0.0 && omega < self.rev_limit {
@@ -117,7 +140,7 @@ impl Combustion {
                         fuel_at_spark: chamber.fuel,
                         x_prev: 0.0,
                         q_mult,
-                        dur: self.burn_dur * (1.0 + 1.2 * dilution),
+                        dur: self.burn_angle(omega, map_pa, dilution),
                     });
                 }
             }
@@ -179,7 +202,7 @@ mod tests {
         for _ in 0..48_000 {
             let phi_prev = phi;
             phi += omega * dt;
-            c.step(0, phi_prev, phi, ch, true, omega);
+            c.step(0, phi_prev, phi, ch, true, omega, P_ATM);
             ch.apply();
             // The spark sits near the end of the cycle (CYCLE − advance), so
             // run half a cycle beyond it to let the whole burn window play out.
@@ -203,6 +226,23 @@ mod tests {
         assert!(ch.fuel < 0.35 * f0, "most fuel consumed (q_mult may trim some)");
         let phi = c.last_phi();
         assert!((phi - 1.0).abs() < 0.05, "stoich charge reads phi≈1, got {phi}");
+    }
+
+    #[test]
+    fn burn_angle_grows_with_rpm_and_shrinks_with_boost() {
+        let c = combustion();
+        let low = c.burn_angle(100.0, P_ATM, 0.0); // ~955 rpm
+        let high = c.burn_angle(800.0, P_ATM, 0.0); // ~7640 rpm
+        assert!(low < high, "turbulence stand-in: angle rises toward asymptote");
+        assert!(
+            high < c.burn_dur_config() * 1.01,
+            "asymptote is the config value"
+        );
+        let boosted = c.burn_angle(400.0, 1.8 * P_ATM, 0.0);
+        let na = c.burn_angle(400.0, P_ATM, 0.0);
+        assert!(boosted < na, "boost tightens the burn");
+        let dilute = c.burn_angle(400.0, P_ATM, 0.5);
+        assert!(dilute > na, "dilution stretch survives");
     }
 
     #[test]
