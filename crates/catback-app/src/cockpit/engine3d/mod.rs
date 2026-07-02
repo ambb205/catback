@@ -6,7 +6,7 @@ pub(crate) mod camera;
 pub(crate) mod mesh;
 
 use self::mesh::{ang_dir, axial_slots, crank_rot, piston_travel, rgba, rod_matrix, MeshData};
-use crate::cockpit::{heat_color, ACCENT, CYAN};
+use crate::cockpit::{heat_color, pressure_tint, ACCENT, CYAN};
 use catback_sim::mechanism::{DrawInfo, CYCLE};
 use catback_sim::{BankView, ViewState};
 use glam::{Mat4, Vec3};
@@ -154,8 +154,133 @@ pub(crate) fn build_layout(m: &DrawInfo, banks: &[BankView]) -> SceneLayout {
     let glow = add(glow);
     let puff = add(mesh::sphere_mesh(1.0, [1.0; 4]));
 
-    let _ = banks; // exhaust/turbo assembly lands in Task 8
-    let radius = (head_d.max(span * 0.6 + bore) * 1.2).max(0.05);
+    // Exhaust: one mirrored run per bank. view.banks[i] == i-th distinct bank
+    // angle; its primaries are that bank's cylinders in order (matches how
+    // the engine configs wire ExhaustBanks, e.g. v8_crossplane [0,2,4,6]).
+    let mut distinct: Vec<f32> = Vec::new();
+    for &(bank, _) in &m.cylinders {
+        let b = bank as f32;
+        if !distinct.iter().any(|x| (x - b).abs() < 1e-3) {
+            distinct.push(b);
+        }
+    }
+    let z_rear = slots.iter().fold(0.0f32, |a, &z| a.max(z)) + bore * 1.6;
+    let mut bank_layouts = Vec::new();
+    for (bi, bv) in banks.iter().enumerate() {
+        let ba = distinct.get(bi).copied().unwrap_or(0.0);
+        let axis = ang_dir(ba);
+        let perp = Vec3::new(axis.y, -axis.x, 0.0);
+        let inboard = if axis.x >= 0.0 { -1.0f32 } else { 1.0 };
+        // Outboard x-sign: follow the bank tilt; inlines/boxers alternate.
+        let out_sign = if ba.sin().abs() > 0.01 {
+            ba.sin().signum()
+        } else if bi == 0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let cpos = Vec3::new(out_sign * (head_d * 0.55), crank_r * 0.6, z_rear);
+        // Header primaries: port -> kick outboard -> sweep down/back -> collector.
+        let cyls: Vec<usize> = m
+            .cylinders
+            .iter()
+            .enumerate()
+            .filter(|(_, &(b, _))| ((b as f32) - ba).abs() < 1e-3)
+            .map(|(i, _)| i)
+            .collect();
+        let mut primaries = Vec::new();
+        for &ci in &cyls {
+            let port = axis * head_d + perp * (bore * 0.24 * -inboard) + Vec3::Z * slots[ci];
+            let kick = port + perp * (bore * 0.55 * -inboard) + axis * (bore * 0.05);
+            let mid = Vec3::new(
+                cpos.x,
+                (port.y + cpos.y) * 0.5,
+                slots[ci] + (z_rear - slots[ci]) * 0.55,
+            );
+            let path = [port, kick, mid, cpos];
+            primaries.push((ci, add(mesh::tube_mesh(&path, bore * 0.11, 8, [1.0; 4]))));
+        }
+        let mut coll = mesh::cylinder_mesh(bore * 0.22, bore * 0.5, 8, [1.0; 4]);
+        mesh::transform(
+            &mut coll,
+            Mat4::from_translation(cpos) * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2),
+        );
+        let collector = add(coll);
+        // Turbo volute on the outboard side of the collector.
+        let turbo = bv.turbo.as_ref().map(|_| {
+            let hc = cpos + Vec3::X * (out_sign * bore * 0.75);
+            let mut housing = mesh::cylinder_mesh(bore * 0.42, bore * 0.26, 10, [1.0; 4]);
+            mesh::transform(
+                &mut housing,
+                Mat4::from_translation(hc)
+                    * Mat4::from_rotation_z(-std::f32::consts::FRAC_PI_2 * out_sign),
+            );
+            let mut imp = MeshData::new();
+            for k in 0..4 {
+                let mut blade = mesh::box_mesh(
+                    Vec3::new(bore * 0.30, bore * 0.03, bore * 0.02),
+                    rgba(IRON, 1.0),
+                );
+                mesh::transform(
+                    &mut blade,
+                    Mat4::from_rotation_y(k as f32 * std::f32::consts::FRAC_PI_2 * 0.5),
+                );
+                mesh::merge(&mut imp, blade);
+            }
+            TurboLayout {
+                housing: add(housing),
+                impeller: add(imp),
+                center: hc,
+                out_sign,
+            }
+        });
+        // Main pipe: straight run rearward, one tube segment per sim cell.
+        let n_cells = bv.pipe_cells.len().max(1);
+        let start = cpos + Vec3::Z * (bore * 0.6);
+        let path: Vec<Vec3> = (0..=n_cells)
+            .map(|k| start + Vec3::Z * (k as f32 * bore * 0.45))
+            .collect();
+        let pipe = add(mesh::tube_mesh(&path, bore * 0.16, 8, [1.0; 4]));
+        let pipe_end = *path.last().unwrap();
+        let muffler = bv.muffler_t.map(|_| {
+            let mut muf = mesh::cylinder_mesh(bore * 0.40, bore * 0.75, 10, [1.0; 4]);
+            mesh::transform(
+                &mut muf,
+                Mat4::from_translation(pipe_end + Vec3::Z * (bore * 0.75))
+                    * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2),
+            );
+            let tail = [
+                pipe_end + Vec3::Z * (bore * 1.5),
+                pipe_end + Vec3::Z * (bore * 2.2),
+            ];
+            mesh::merge(&mut muf, mesh::tube_mesh(&tail, bore * 0.13, 8, [1.0; 4]));
+            add(muf)
+        });
+        let puff_at = turbo
+            .as_ref()
+            .map(|t| t.center + Vec3::Y * (bore * 0.9))
+            .unwrap_or(cpos);
+        bank_layouts.push(BankLayout {
+            bank: ba,
+            out_sign,
+            primaries,
+            collector,
+            pipe,
+            muffler,
+            turbo,
+            puff_at,
+        });
+    }
+
+    let max_cells = banks.iter().map(|b| b.pipe_cells.len()).max().unwrap_or(0) as f32;
+    let z_far = z_rear + bore * (0.6 + 0.45 * max_cells + 3.0);
+    let radius = (head_d.max(span * 0.6 + bore).max(z_far * 0.55) * 1.2).max(0.05);
+    // Center shifts rearward so the whole pipe run stays in frame.
+    let center = Vec3::new(
+        0.0,
+        head_d * 0.25,
+        if banks.is_empty() { 0.0 } else { z_far * 0.3 },
+    );
     SceneLayout {
         meshes,
         ghost,
@@ -165,10 +290,10 @@ pub(crate) fn build_layout(m: &DrawInfo, banks: &[BankView]) -> SceneLayout {
         valve,
         glow,
         puff,
-        banks: Vec::new(),
+        banks: bank_layouts,
         slots,
         head_d,
-        center: Vec3::new(0.0, head_d * 0.3, 0.0),
+        center,
         radius,
     }
 }
@@ -264,7 +389,81 @@ pub(crate) fn frame_scene(
             }
         }
     }
-    let _ = turbo_spin; // consumed in Task 8
+    // Exhaust + turbo: primaries flash with their chamber, pipe cells stream
+    // live temperature/pressure colors, the volute glows with outlet temp.
+    let mut color_updates = Vec::new();
+    for (bl, bv) in layout.banks.iter().zip(view.banks.iter()) {
+        for &(ci, mid) in &bl.primaries {
+            let (t, p) = view.chambers.get(ci).copied().unwrap_or((300.0, 101_325.0));
+            items.push(DrawItem {
+                mesh: mid,
+                model: Mat4::IDENTITY,
+                override_color: Some(rgba(pressure_tint(heat_color(t), p), 1.0)),
+                emissive: 0.8,
+                translucent: false,
+            });
+        }
+        items.push(DrawItem {
+            mesh: bl.collector,
+            model: Mat4::IDENTITY,
+            override_color: Some(rgba(heat_color(bv.collector_t), 1.0)),
+            emissive: 0.8,
+            translucent: false,
+        });
+        color_updates.push((
+            bl.pipe,
+            bv.pipe_cells
+                .iter()
+                .map(|&(t, p)| rgba(pressure_tint(heat_color(t), p), 1.0))
+                .collect(),
+        ));
+        items.push(DrawItem {
+            mesh: bl.pipe,
+            model: Mat4::IDENTITY,
+            override_color: None, // vertex colors carry the live cell state
+            emissive: 0.8,
+            translucent: false,
+        });
+        if let (Some(mid), Some(mt)) = (bl.muffler, bv.muffler_t) {
+            items.push(DrawItem {
+                mesh: mid,
+                model: Mat4::IDENTITY,
+                override_color: Some(rgba(heat_color(mt), 1.0)),
+                emissive: 0.8,
+                translucent: false,
+            });
+        }
+        if let (Some(tl), Some(tb)) = (&bl.turbo, &bv.turbo) {
+            // Housing is translucent so the spinning impeller reads through it.
+            translucent.push(DrawItem {
+                mesh: tl.housing,
+                model: Mat4::IDENTITY,
+                override_color: Some(rgba(heat_color(tb.outlet_t), 0.55)),
+                emissive: 0.85,
+                translucent: true,
+            });
+            items.push(DrawItem {
+                mesh: tl.impeller,
+                model: Mat4::from_translation(tl.center)
+                    * Mat4::from_rotation_z(-std::f32::consts::FRAC_PI_2 * tl.out_sign)
+                    * Mat4::from_rotation_y(turbo_spin),
+                override_color: None,
+                emissive: 0.3,
+                translucent: false,
+            });
+            if tb.vent > 0.01 {
+                let a = (tb.vent * 6.0).min(1.0) * 0.8;
+                translucent.push(DrawItem {
+                    mesh: layout.puff,
+                    model: Mat4::from_translation(bl.puff_at)
+                        * Mat4::from_scale(Vec3::splat(bore * (0.35 + tb.vent.min(0.4) * 2.5))),
+                    override_color: Some([0.9, 0.92, 0.96, a]),
+                    emissive: 1.0,
+                    translucent: true,
+                });
+            }
+        }
+    }
     items.push(DrawItem {
         mesh: layout.ghost,
         model: Mat4::IDENTITY,
@@ -272,10 +471,10 @@ pub(crate) fn frame_scene(
         emissive: 0.4,
         translucent: true,
     });
-    items.extend(translucent); // glows draw after the ghost
+    items.extend(translucent); // glows/housings/puffs draw after the ghost
     Scene {
         items,
-        color_updates: Vec::new(),
+        color_updates,
         view_proj,
     }
 }
@@ -353,6 +552,77 @@ mod tests {
         let crank = s.items.iter().find(|i| i.mesh == l.crank).unwrap();
         let got = crank.model * mesh::ang_dir(0.0).extend(1.0);
         assert!(got.truncate().distance(mesh::ang_dir(0.9)) < 1e-5);
+    }
+
+    fn bank_view(cells: usize, turbo: bool) -> catback_sim::BankView {
+        catback_sim::BankView {
+            collector_t: 900.0,
+            pipe_cells: vec![(700.0, 101_325.0); cells],
+            muffler_t: Some(500.0),
+            turbo: turbo.then_some(catback_sim::TurboBankView {
+                shaft_rpm: 80_000.0,
+                outlet_t: 1000.0,
+                vent: 0.0,
+            }),
+        }
+    }
+
+    #[test]
+    fn exhaust_pipe_segments_match_cells_and_run_rearward() {
+        let m = i4();
+        let l = build_layout(&m, &[bank_view(12, false)]);
+        assert_eq!(l.banks.len(), 1);
+        let b = &l.banks[0];
+        assert_eq!(b.primaries.len(), 4);
+        let pipe = &l.meshes[b.pipe];
+        assert_eq!(pipe.seg_spans.len(), 12);
+        let (s0, _) = pipe.seg_spans[0];
+        let (sl, nl) = pipe.seg_spans[11];
+        let z_first = pipe.positions[s0 as usize].z;
+        let z_last = pipe.positions[(sl + nl - 1) as usize].z;
+        assert!(z_last > z_first); // rearward = +Z
+        assert!(b.muffler.is_some() && b.turbo.is_none());
+    }
+
+    #[test]
+    fn v_banks_mirror_and_carry_twin_turbos() {
+        let v8 = DrawInfo {
+            crank_r: 0.046,
+            rod: 0.144,
+            bore: 0.093,
+            cylinders: (0..8)
+                .map(|i| {
+                    let v = std::f64::consts::FRAC_PI_4;
+                    (
+                        if i % 2 == 0 { -v } else { v },
+                        i as f64 * std::f64::consts::FRAC_PI_2,
+                    )
+                })
+                .collect(),
+        };
+        let l = build_layout(&v8, &[bank_view(8, true), bank_view(8, true)]);
+        assert_eq!(l.banks.len(), 2);
+        assert_eq!(l.banks[0].out_sign, -l.banks[1].out_sign);
+        assert_eq!(l.banks[0].primaries.len(), 4);
+        assert!(l.banks.iter().all(|b| b.turbo.is_some()));
+    }
+
+    #[test]
+    fn frame_streams_cell_colors_and_puffs_on_vent() {
+        let m = i4();
+        let mut bv = bank_view(6, true);
+        let l = build_layout(&m, &[bv.clone()]);
+        let mut v = view_of(&m);
+        v.banks = vec![bv.clone()];
+        let s = frame_scene(&l, &v, 0.0, 0.3, glam::Mat4::IDENTITY);
+        let (pipe_mesh, colors) = &s.color_updates[0];
+        assert_eq!(*pipe_mesh, l.banks[0].pipe);
+        assert_eq!(colors.len(), 6);
+        assert!(!s.items.iter().any(|i| i.mesh == l.puff)); // vent = 0
+        bv.turbo.as_mut().unwrap().vent = 0.2;
+        v.banks = vec![bv];
+        let s = frame_scene(&l, &v, 0.0, 0.3, glam::Mat4::IDENTITY);
+        assert!(s.items.iter().any(|i| i.mesh == l.puff && i.translucent));
     }
 
     #[test]

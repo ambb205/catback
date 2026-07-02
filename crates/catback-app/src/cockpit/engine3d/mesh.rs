@@ -348,8 +348,9 @@ mod tests {
         let z = axial_slots(&i4, bore);
         assert!(z.iter().sum::<f32>().abs() < 1e-4); // centered
         assert!((z[1] - z[0] - 1.15 * bore).abs() < 1e-4); // slot spacing
+        let v = std::f64::consts::FRAC_PI_4;
         let v8: Vec<(f64, f64)> = (0..8)
-            .map(|i| (if i % 2 == 0 { -0.7854 } else { 0.7854 }, i as f64))
+            .map(|i| (if i % 2 == 0 { -v } else { v }, i as f64))
             .collect();
         let zv = axial_slots(&v8, bore);
         assert!((zv[1] - zv[0] - 0.4 * 1.15 * bore).abs() < 1e-4); // bank offset
