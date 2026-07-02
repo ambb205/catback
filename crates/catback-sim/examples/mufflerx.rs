@@ -66,6 +66,7 @@ fn run_script(cfg: &EngineConfig, ir: Option<&[f32]>) -> Vec<Capture> {
         lf_noise: cfg.audio.lf_noise as f32,
         hf_noise: cfg.audio.hf_noise as f32,
         brightness: cfg.audio.brightness as f32,
+        whine: cfg.audio.whine as f32,
     };
     let mut chain = ExhaustChain::new(SIM_RATE, params, ir);
 

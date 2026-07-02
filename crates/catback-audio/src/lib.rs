@@ -98,6 +98,10 @@ pub struct AudioParams {
     pub hf_noise: f32,
     /// Scales the dQ/dt radiation term (rasp/edge).
     pub brightness: f32,
+    /// Turbo voice level, 0..1: scales the whine partials and the steady
+    /// boost whoosh (the vent psshh stays independent — it's an event, and
+    /// Recirc already quiets it at the key). NA engines leave this 0.
+    pub whine: f32,
 }
 
 impl Default for AudioParams {
@@ -108,8 +112,22 @@ impl Default for AudioParams {
             lf_noise: 0.8,
             hf_noise: 0.1,
             brightness: 1.0,
+            whine: 0.0,
         }
     }
+}
+
+/// Per-sample physical turbo state driving the chain's turbo voices
+/// (ADR-0012): whine partials at shaft harmonics, hiss keyed to vent/surge
+/// flow. Zero keys = the voices are skipped entirely (NA bit-identity).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TurboKeys {
+    /// Shaft rotation frequency, Hz (rpm / 60).
+    pub shaft_hz: f32,
+    /// 0..1: spin × forward flow. Collapses during surge — flutter AM for free.
+    pub load: f32,
+    /// BOV + surge backflow, kg/s.
+    pub vent: f32,
 }
 
 /// Turns the engine's audio signal (collector gauge pressure sum, scaled —
@@ -156,6 +174,10 @@ pub struct ExhaustChain {
     lev_peak: f32,
     lev_gain: f32,
     conv: Option<Convolver>,
+    /// Set by the caller each sample when a turbo exists; Default = silent.
+    pub turbo: TurboKeys,
+    whine_ph: [f32; 2],
+    vent_env: f32,
 }
 
 /// Ange's crossfade between the derivative term and the direct term. The
@@ -199,6 +221,21 @@ const LEVELER_MAX_GAIN: f32 = 1.9;
 const LEVELER_MIN_GAIN: f32 = 1e-5;
 const LEVELER_PEAK_DECAY: f32 = 0.999;
 
+/// Turbo voices (ADR-0012). Whine partials at low shaft harmonics — the
+/// blade-pass fundamental is ultrasonic; what an ear calls "spool whine" is
+/// this harmonic cluster sweeping up with shaft speed. Levels are taste
+/// constants; the per-engine `whine` knob scales the whole voice.
+const WHINE_PARTIALS: [(f32, f32); 2] = [(2.0, 1.0), (3.0, 0.55)];
+const WHINE_GAIN: f32 = 0.05;
+const WHINE_F_MAX: f32 = 9_000.0;
+/// Vent hiss: envelope smoothing and level per kg/s of vent/surge flow.
+const A_VENT: f32 = 0.02;
+const VENT_GAIN: f32 = 1.4;
+/// Steady intake whoosh under boost, keyed to load and scaled by the same
+/// `whine` knob (the knob owns the whole intake-side turbo voice; the vent
+/// psshh stays independent — it's an event, and Recirc already quiets it).
+const WHOOSH_GAIN: f32 = 0.02;
+
 /// Convolution block size at the sim rate (~5 ms latency).
 pub const CONV_BLOCK: usize = 256;
 
@@ -226,6 +263,9 @@ impl ExhaustChain {
             lev_peak: 0.0,
             lev_gain: 1.0,
             conv: ir.and_then(|ir| Convolver::new(ir, CONV_BLOCK)),
+            turbo: TurboKeys::default(),
+            whine_ph: [0.0; 2],
+            vent_env: 0.0,
         }
     }
 
@@ -304,6 +344,33 @@ impl ExhaustChain {
             let wet = conv.process(y);
             let mix = self.params.convolution.clamp(0.0, 1.0);
             y = y * (1.0 - mix) + wet * mix;
+        }
+        // Turbo voices: whine partials + vent hiss + boost whoosh, keyed to
+        // physical state (ADR-0012), post-convolution because they radiate
+        // from the intake side, not through the exhaust IR. Skipped entirely
+        // at zero keys so the NA path stays bit-identical (including the
+        // RNG sequence).
+        let tk = self.turbo;
+        if tk.load > 0.0 || tk.vent > 0.0 || self.vent_env > 1e-5 {
+            self.vent_env += (tk.vent.min(1.0) - self.vent_env) * A_VENT;
+            let g = self.params.whine * tk.load * tk.load * WHINE_GAIN;
+            if g > 0.0 {
+                let mut whine = 0.0;
+                for (i, (mult, lvl)) in WHINE_PARTIALS.iter().enumerate() {
+                    let f = tk.shaft_hz * mult;
+                    if f > 0.0 && f < WHINE_F_MAX {
+                        self.whine_ph[i] = (self.whine_ph[i] + f * self.dt).fract();
+                        whine += lvl * (std::f32::consts::TAU * self.whine_ph[i]).sin();
+                    }
+                }
+                y += whine * g;
+            }
+            let whoosh = self.params.whine * tk.load * WHOOSH_GAIN;
+            let hiss_env = self.vent_env * VENT_GAIN + whoosh;
+            if hiss_env > 1e-6 {
+                let w = self.white();
+                y += w * hiss_env;
+            }
         }
         // AGC toward a constant perceived level (Ange's leveling filter).
         self.lev_peak *= LEVELER_PEAK_DECAY;
@@ -421,6 +488,112 @@ impl Resampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn drive(chain: &mut ExhaustChain, n: usize) -> Vec<f32> {
+        // Deterministic pseudo-engine input.
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                chain.process(0.2 * (t * 90.0 * std::f32::consts::TAU).sin())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn zero_turbo_keys_is_bit_identical() {
+        let p = AudioParams {
+            whine: 1.0,
+            ..Default::default()
+        };
+        let mut a = ExhaustChain::new(48_000, p, None);
+        let mut b = ExhaustChain::new(48_000, p, None);
+        b.turbo = TurboKeys::default(); // explicit no-op
+        let (ya, yb) = (drive(&mut a, 4800), drive(&mut b, 4800));
+        assert_eq!(ya, yb, "NA path must be untouched");
+    }
+
+    /// Normalized power at one frequency (Goertzel). The AGC levels total
+    /// RMS, so the voices must be detected where they live: a spectral line
+    /// for the whine, a broadband tilt for the hiss.
+    fn goertzel(v: &[f32], f: f32, rate: f32) -> f32 {
+        let w = std::f32::consts::TAU * f / rate;
+        let c = 2.0 * w.cos();
+        let (mut s1, mut s2) = (0.0f32, 0.0f32);
+        for &x in v {
+            let s0 = x + c * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        (s1 * s1 + s2 * s2 - c * s1 * s2) / (v.len() as f32 * v.len() as f32)
+    }
+
+    /// First-difference energy over total energy: rises with broadband HF.
+    fn hf_tilt(v: &[f32]) -> f32 {
+        let d: f32 = v.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
+        let e: f32 = v.iter().map(|s| s * s).sum();
+        d / e.max(1e-12)
+    }
+
+    #[test]
+    fn whine_and_vent_add_energy() {
+        let p = AudioParams {
+            whine: 1.0,
+            ..Default::default()
+        };
+        let mut quiet = ExhaustChain::new(48_000, p, None);
+        let mut loud = ExhaustChain::new(48_000, p, None);
+        loud.turbo = TurboKeys {
+            shaft_hz: 1500.0,
+            load: 1.0,
+            vent: 0.0,
+        };
+        let (yq, yl) = (drive(&mut quiet, 9600), drive(&mut loud, 9600));
+        // First whine partial sits at 2 × shaft_hz = 3 kHz.
+        let (gq, gl) = (
+            goertzel(&yq, 3000.0, 48_000.0),
+            goertzel(&yl, 3000.0, 48_000.0),
+        );
+        assert!(
+            gl > 10.0 * gq,
+            "whine line must stand at 3 kHz: {gl:.2e} vs {gq:.2e}"
+        );
+
+        let mut vent = ExhaustChain::new(48_000, p, None);
+        vent.turbo = TurboKeys {
+            shaft_hz: 0.0,
+            load: 0.0,
+            vent: 0.25,
+        };
+        let yv = drive(&mut vent, 9600);
+        assert!(
+            hf_tilt(&yv) > 2.0 * hf_tilt(&yq),
+            "vent hiss must brighten the output: {} vs {}",
+            hf_tilt(&yv),
+            hf_tilt(&yq)
+        );
+    }
+
+    #[test]
+    fn whine_knob_gates_the_whine() {
+        let p = AudioParams {
+            whine: 0.0,
+            ..Default::default()
+        };
+        let mut a = ExhaustChain::new(48_000, p, None);
+        let mut b = ExhaustChain::new(48_000, p, None);
+        b.turbo = TurboKeys {
+            shaft_hz: 1500.0,
+            load: 1.0,
+            vent: 0.0,
+        };
+        // whine=0 and vent=0: the turbo branch may run but must contribute ~0.
+        let (ya, yb) = (drive(&mut a, 4800), drive(&mut b, 4800));
+        let diff: f32 = ya.iter().zip(&yb).map(|(x, y)| (x - y).abs()).sum();
+        assert!(
+            diff < 1e-3,
+            "whine knob at 0 silences the voice, diff {diff}"
+        );
+    }
 
     #[test]
     fn unity_rate_passes_through() {

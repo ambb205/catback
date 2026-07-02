@@ -64,6 +64,7 @@ fn params_from(cfg: &EngineConfig) -> AudioParams {
         lf_noise: a.lf_noise as f32,
         hf_noise: a.hf_noise as f32,
         brightness: a.brightness as f32,
+        whine: a.whine as f32,
     }
 }
 

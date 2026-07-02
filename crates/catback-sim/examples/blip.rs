@@ -47,6 +47,7 @@ fn main() {
         lf_noise: cfg.audio.lf_noise as f32,
         hf_noise: cfg.audio.hf_noise as f32,
         brightness: cfg.audio.brightness as f32,
+        whine: cfg.audio.whine as f32,
     };
     let mut chain_dry = ExhaustChain::new(SIM_RATE, params, None);
 

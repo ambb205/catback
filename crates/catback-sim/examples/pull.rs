@@ -68,6 +68,7 @@ fn main() {
         lf_noise: eng_cfg.audio.lf_noise as f32,
         hf_noise: eng_cfg.audio.hf_noise as f32,
         brightness: eng_cfg.audio.brightness as f32,
+        whine: eng_cfg.audio.whine as f32,
     };
     let ir = eng_cfg.audio.impulse_response.as_ref().and_then(|rel| {
         let ir_path = if Path::new(rel).is_file() {
