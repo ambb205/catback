@@ -141,7 +141,18 @@ pub(crate) fn sphere_mesh(r: f32, c: [f32; 4]) -> MeshData {
 /// Sweep a ring along a polyline. One seg_span per path segment so exhaust
 /// cells can be recolored individually each frame.
 pub(crate) fn tube_mesh(path: &[Vec3], r: f32, sides: usize, c: [f32; 4]) -> MeshData {
-    assert!(path.len() >= 2);
+    tube_mesh_tapered(path, &vec![r; path.len()], sides, c)
+}
+
+/// Variable-radius sweep — collectors, flares, volutes. Outline rings only at
+/// the ends (a ring at every station reads as scaffolding).
+pub(crate) fn tube_mesh_tapered(
+    path: &[Vec3],
+    radii: &[f32],
+    sides: usize,
+    c: [f32; 4],
+) -> MeshData {
+    assert!(path.len() >= 2 && radii.len() == path.len());
     let mut m = MeshData::new();
     let frame = |i: usize| {
         let a = path[i.saturating_sub(1)];
@@ -156,7 +167,7 @@ pub(crate) fn tube_mesh(path: &[Vec3], r: f32, sides: usize, c: [f32; 4]) -> Mes
         (0..=sides)
             .map(|k| {
                 let a = std::f32::consts::TAU * k as f32 / sides as f32;
-                path[i] + (side * a.cos() + up * a.sin()) * r
+                path[i] + (side * a.cos() + up * a.sin()) * radii[i]
             })
             .collect()
     };
@@ -169,9 +180,86 @@ pub(crate) fn tube_mesh(path: &[Vec3], r: f32, sides: usize, c: [f32; 4]) -> Mes
         }
         m.seg_spans.push((start, (sides * 4) as u32));
     }
-    for i in 0..path.len() {
+    for i in [0, path.len() - 1] {
         m.push_poly_line(&ring(i)[..sides], true, c);
     }
+    m
+}
+
+/// Centripetal-ish Catmull-Rom through `pts`, `n_out` samples including both
+/// endpoints. The artsy-bend workhorse: waypoints in, smooth sweep out.
+pub(crate) fn catmull_rom(pts: &[Vec3], n_out: usize) -> Vec<Vec3> {
+    assert!(pts.len() >= 2 && n_out >= 2);
+    let get = |i: isize| pts[i.clamp(0, pts.len() as isize - 1) as usize];
+    let segs = pts.len() - 1;
+    (0..n_out)
+        .map(|s| {
+            let u = s as f32 / (n_out - 1) as f32 * segs as f32;
+            let i = (u.floor() as usize).min(segs - 1);
+            let t = u - i as f32;
+            let (p0, p1, p2, p3) = (
+                get(i as isize - 1),
+                get(i as isize),
+                get(i as isize + 1),
+                get(i as isize + 2),
+            );
+            let (t2, t3) = (t * t, t * t * t);
+            0.5 * ((2.0 * p1)
+                + (p2 - p0) * t
+                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3)
+        })
+        .collect()
+}
+
+/// Tapered prism along Y (cone when r1 = 0; cylinder when r0 = r1).
+pub(crate) fn cone_mesh(r0: f32, r1: f32, half_h: f32, sides: usize, c: [f32; 4]) -> MeshData {
+    let mut m = MeshData::new();
+    let at = |i: usize, y: f32, r: f32| {
+        let a = std::f32::consts::TAU * i as f32 / sides as f32;
+        Vec3::new(r * a.cos(), y, r * a.sin())
+    };
+    for i in 0..sides {
+        let am = std::f32::consts::TAU * (i as f32 + 0.5) / sides as f32;
+        let n = Vec3::new(am.cos(), 0.0, am.sin());
+        m.push_quad(
+            [
+                at(i, -half_h, r0),
+                at(i + 1, -half_h, r0),
+                at(i + 1, half_h, r1),
+                at(i, half_h, r1),
+            ],
+            n,
+            c,
+            false,
+        );
+        for (y, r) in [(-half_h, r0), (half_h, r1)] {
+            if r > 1e-6 {
+                let n_cap = Vec3::new(0.0, y.signum(), 0.0);
+                m.push_tri([Vec3::new(0.0, y, 0.0), at(i, y, r), at(i + 1, y, r)], n_cap, c);
+            }
+        }
+    }
+    for (y, r) in [(-half_h, r0), (half_h, r1)] {
+        if r > 1e-6 {
+            let ring: Vec<Vec3> = (0..sides).map(|i| at(i, y, r)).collect();
+            m.push_poly_line(&ring, true, c);
+        }
+    }
+    m
+}
+
+/// Wireframe-only helix around +Y (valve springs). Lines, no triangles.
+pub(crate) fn helix_lines(r: f32, height: f32, turns: f32, steps: usize, c: [f32; 4]) -> MeshData {
+    let mut m = MeshData::new();
+    let pts: Vec<Vec3> = (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            let a = t * turns * std::f32::consts::TAU;
+            Vec3::new(r * a.cos(), t * height, r * a.sin())
+        })
+        .collect();
+    m.push_poly_line(&pts, false, c);
     m
 }
 
@@ -306,6 +394,36 @@ mod tests {
             .collect();
         let mean = ring0.iter().copied().sum::<Vec3>() / ring0.len() as f32;
         assert!(mean.distance(path[0]) < 0.05);
+    }
+
+    #[test]
+    fn catmull_rom_hits_endpoints_and_controls() {
+        let pts = [
+            Vec3::ZERO,
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(2.0, 0.0, 1.0),
+            Vec3::new(3.0, 0.5, 2.0),
+        ];
+        let out = catmull_rom(&pts, 13); // 4 samples per segment
+        assert_eq!(out.len(), 13);
+        assert!(out[0].distance(pts[0]) < 1e-6);
+        assert!(out[12].distance(pts[3]) < 1e-6);
+        // Interior control points are hit at their parameter positions.
+        assert!(out[4].distance(pts[1]) < 1e-5);
+        assert!(out[8].distance(pts[2]) < 1e-5);
+    }
+
+    #[test]
+    fn tapered_tube_and_cone_and_helix_are_wellformed() {
+        let path = [Vec3::ZERO, Vec3::Z, Vec3::Z * 2.0];
+        let t = tube_mesh_tapered(&path, &[0.2, 0.15, 0.1], 8, [1.0; 4]);
+        check(&t);
+        assert_eq!(t.seg_spans.len(), 2);
+        check(&cone_mesh(0.3, 0.1, 0.5, 8, [1.0; 4]));
+        check(&cone_mesh(0.3, 0.0, 0.5, 8, [1.0; 4])); // true cone: no top cap
+        let h = helix_lines(0.05, 0.2, 4.0, 32, [1.0; 4]);
+        check(&h);
+        assert!(h.tris.is_empty() && !h.lines.is_empty());
     }
 
     #[test]
