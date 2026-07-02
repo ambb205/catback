@@ -52,10 +52,22 @@ impl Default for Controls {
 }
 
 /// Persistent cockpit-side state the App owns across frames.
-#[derive(Default)]
 pub struct CockpitState {
     pub(crate) dyno: plots::DynoCurve,
     pub(crate) last_engine: String,
+    pub view3d: bool,
+    pub(crate) engine3d: engine3d::Engine3d,
+}
+
+impl Default for CockpitState {
+    fn default() -> Self {
+        Self {
+            dyno: plots::DynoCurve::default(),
+            last_engine: String::new(),
+            view3d: true,
+            engine3d: engine3d::Engine3d::new(),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -197,8 +209,8 @@ fn gauge_column(
     }
 }
 
-/// Center hero: the engine view. Task 9 makes this dispatch 3D-with-fallback;
-/// until then it hosts the 2D cross-section at hero size.
+/// Center hero: the 3D engine view, falling back to the 2D cross-section
+/// when `[V]`-toggled or when GL is unavailable.
 fn hero(
     ui: &mut Ui,
     size: Vec2,
@@ -207,8 +219,17 @@ fn hero(
     anim_theta: f64,
     turbo_spin: f64,
 ) {
-    let _ = state;
+    if state.view3d
+        && state
+            .engine3d
+            .show(ui, size, &snap.view, anim_theta, turbo_spin)
+    {
+        return;
+    }
     engine2d::engine_view(ui, size, snap, anim_theta, turbo_spin);
+    if state.view3d && state.engine3d.failed() {
+        ui.label(mono("3D VIEW UNAVAILABLE — 2D FALLBACK", 10.0, WARN));
+    }
 }
 
 pub(crate) fn mono(text: &str, size: f32, color: Color32) -> egui::RichText {

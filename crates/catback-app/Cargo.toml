@@ -6,7 +6,7 @@ edition.workspace = true
 [dependencies]
 catback-sim = { path = "../catback-sim" }
 catback-audio = { path = "../catback-audio" }
-eframe = "0.35.0"
+eframe = { version = "0.35.0", features = ["glow"] }
 notify = "8.2.0"
 anyhow = "1.0.103"
 egui = "0.35"

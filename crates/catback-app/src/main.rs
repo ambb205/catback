@@ -22,7 +22,9 @@ fn main() -> eframe::Result {
             .with_min_inner_size([1200.0, 720.0])
             .with_title("CATBACK // ENGINE SIMULATOR"),
         // The 3D engine view renders with depth testing through a glow paint
-        // callback; eframe allocates no depth buffer unless asked.
+        // callback; eframe allocates no depth buffer unless asked, and 0.35
+        // defaults to the wgpu renderer.
+        renderer: eframe::Renderer::Glow,
         depth_buffer: 24,
         ..Default::default()
     };
@@ -291,6 +293,9 @@ impl App {
         }
         if ctx.input(|i| i.key_pressed(egui::Key::G)) {
             let _ = self.tx.send(Command::ToggleRig);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::V)) {
+            self.cockpit.view3d = !self.cockpit.view3d;
         }
         // Virtual mic: [M] walks the gas network, shift reverses.
         if ctx.input(|i| i.key_pressed(egui::Key::M)) {

@@ -17,7 +17,7 @@ pub(crate) struct OrbitCamera {
 impl OrbitCamera {
     /// Frame a bounding sphere: 3/4 view, distance scaled to fit.
     pub fn frame(center: Vec3, radius: f32) -> Self {
-        let dist = (radius * 2.4).max(0.1);
+        let dist = (radius * 2.0).max(0.1);
         Self {
             yaw: 0.7,
             pitch: 0.32,

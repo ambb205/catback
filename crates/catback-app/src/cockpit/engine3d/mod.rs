@@ -1,15 +1,140 @@
 //! True-3D hero engine view: procedural meshes, orbit camera, glow renderer.
-// TODO(Task 9): remove this allow once the renderer consumes the module.
-#![allow(dead_code)]
 
 pub(crate) mod camera;
 pub(crate) mod mesh;
+pub(crate) mod renderer;
 
+use self::camera::OrbitCamera;
 use self::mesh::{ang_dir, axial_slots, crank_rot, piston_travel, rgba, rod_matrix, MeshData};
-use crate::cockpit::{heat_color, pressure_tint, ACCENT, CYAN};
+use self::renderer::Renderer;
+use crate::cockpit::{heat_color, pressure_tint, ACCENT, CYAN, DIM, PANEL};
 use catback_sim::mechanism::{DrawInfo, CYCLE};
 use catback_sim::{BankView, ViewState};
 use glam::{Mat4, Vec3};
+use std::sync::{Arc, Mutex};
+
+/// Fingerprint of everything the static meshes depend on; a change means
+/// hot-reload swapped engines and the scene must be rebuilt.
+#[derive(Clone, PartialEq)]
+pub(crate) struct GeomKey {
+    crank_r: u64,
+    rod: u64,
+    bore: u64,
+    cylinders: Vec<(u64, u64)>,
+    banks: Vec<(usize, bool, bool)>, // (cells, muffler?, turbo?)
+}
+
+pub(crate) fn geom_key(view: &ViewState) -> GeomKey {
+    let m = &view.mech;
+    GeomKey {
+        crank_r: m.crank_r.to_bits(),
+        rod: m.rod.to_bits(),
+        bore: m.bore.to_bits(),
+        cylinders: m
+            .cylinders
+            .iter()
+            .map(|&(a, b)| (a.to_bits(), b.to_bits()))
+            .collect(),
+        banks: view
+            .banks
+            .iter()
+            .map(|b| (b.pipe_cells.len(), b.muffler_t.is_some(), b.turbo.is_some()))
+            .collect(),
+    }
+}
+
+pub(crate) struct Engine3d {
+    renderer: Arc<Mutex<Renderer>>,
+    camera: Option<OrbitCamera>,
+    layout: Option<SceneLayout>,
+    key: Option<GeomKey>,
+}
+
+impl Engine3d {
+    pub fn new() -> Self {
+        Self {
+            renderer: Arc::new(Mutex::new(Renderer::new())),
+            camera: None,
+            layout: None,
+            key: None,
+        }
+    }
+
+    pub fn failed(&self) -> bool {
+        self.renderer.lock().map(|r| r.failed).unwrap_or(true)
+    }
+
+    /// Draw the 3D hero panel. Returns false if GL has failed (caller shows
+    /// the 2D fallback instead).
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        size: egui::Vec2,
+        view: &ViewState,
+        theta: f64,
+        turbo_spin: f64,
+    ) -> bool {
+        if self.failed() {
+            return false;
+        }
+        let (resp, painter) = ui.allocate_painter(size, egui::Sense::click_and_drag());
+        let rect = resp.rect;
+        painter.rect_filled(rect, egui::CornerRadius::same(8), PANEL);
+        if view.mech.cylinders.is_empty() {
+            return true; // empty panel, matches the 2D early-return
+        }
+        let key = geom_key(view);
+        if self.key.as_ref() != Some(&key) {
+            self.key = Some(key);
+            let mut layout = build_layout(&view.mech, &view.banks);
+            self.camera = Some(OrbitCamera::frame(layout.center, layout.radius));
+            if let Ok(mut r) = self.renderer.lock() {
+                r.pending_meshes = Some(std::mem::take(&mut layout.meshes));
+            }
+            self.layout = Some(layout);
+        }
+        let (Some(cam), Some(layout)) = (self.camera.as_mut(), self.layout.as_ref()) else {
+            return true;
+        };
+        if resp.dragged() {
+            cam.drag(resp.drag_delta());
+        }
+        if resp.double_clicked() {
+            cam.reset();
+        }
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                cam.zoom(scroll);
+            }
+        }
+        cam.update(ui.input(|i| i.stable_dt).min(0.1));
+        let aspect = rect.width() / rect.height().max(1.0);
+        let scene = frame_scene(layout, view, theta, turbo_spin as f32, cam.view_proj(aspect));
+        if let Ok(mut r) = self.renderer.lock() {
+            r.scene = Some(scene);
+        }
+        let renderer = self.renderer.clone();
+        painter.add(egui::PaintCallback {
+            rect,
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                move |_info, glow_painter| {
+                    if let Ok(mut r) = renderer.lock() {
+                        r.paint(glow_painter.gl());
+                    }
+                },
+            )),
+        });
+        painter.text(
+            egui::pos2(rect.left() + 12.0, rect.top() + 14.0),
+            egui::Align2::LEFT_CENTER,
+            "ENGINE · DRAG ORBIT · SCROLL ZOOM · 2×CLICK RESET",
+            egui::FontId::monospace(10.0),
+            DIM,
+        );
+        true
+    }
+}
 
 pub(crate) struct DrawItem {
     pub mesh: usize,
@@ -36,8 +161,6 @@ pub(crate) struct TurboLayout {
 }
 
 pub(crate) struct BankLayout {
-    pub bank: f32,
-    pub out_sign: f32,
     /// (global cylinder/chamber index, primary tube mesh).
     pub primaries: Vec<(usize, usize)>,
     pub collector: usize,
@@ -235,10 +358,14 @@ pub(crate) fn build_layout(m: &DrawInfo, banks: &[BankView]) -> SceneLayout {
             }
         });
         // Main pipe: straight run rearward, one tube segment per sim cell.
+        // Real pipes are meters long; compress the run so the engine stays
+        // the hero and pulses still read cell-by-cell.
         let n_cells = bv.pipe_cells.len().max(1);
+        let pipe_len = (n_cells as f32 * bore * 0.45).clamp(head_d * 1.2, head_d * 2.4);
+        let cell_len = pipe_len / n_cells as f32;
         let start = cpos + Vec3::Z * (bore * 0.6);
         let path: Vec<Vec3> = (0..=n_cells)
-            .map(|k| start + Vec3::Z * (k as f32 * bore * 0.45))
+            .map(|k| start + Vec3::Z * (k as f32 * cell_len))
             .collect();
         let pipe = add(mesh::tube_mesh(&path, bore * 0.16, 8, [1.0; 4]));
         let pipe_end = *path.last().unwrap();
@@ -261,8 +388,6 @@ pub(crate) fn build_layout(m: &DrawInfo, banks: &[BankView]) -> SceneLayout {
             .map(|t| t.center + Vec3::Y * (bore * 0.9))
             .unwrap_or(cpos);
         bank_layouts.push(BankLayout {
-            bank: ba,
-            out_sign,
             primaries,
             collector,
             pipe,
@@ -272,15 +397,20 @@ pub(crate) fn build_layout(m: &DrawInfo, banks: &[BankView]) -> SceneLayout {
         });
     }
 
-    let max_cells = banks.iter().map(|b| b.pipe_cells.len()).max().unwrap_or(0) as f32;
-    let z_far = z_rear + bore * (0.6 + 0.45 * max_cells + 3.0);
-    let radius = (head_d.max(span * 0.6 + bore).max(z_far * 0.55) * 1.2).max(0.05);
-    // Center shifts rearward so the whole pipe run stays in frame.
-    let center = Vec3::new(
-        0.0,
-        head_d * 0.25,
-        if banks.is_empty() { 0.0 } else { z_far * 0.3 },
-    );
+    // Frame the engine plus the (compressed) exhaust run: rear extent is the
+    // tailpipe tip; the camera target sits between engine and pipe.
+    let z_far = if banks.is_empty() {
+        span * 0.5 + bore
+    } else {
+        let max_cells = banks.iter().map(|b| b.pipe_cells.len().max(1)).max().unwrap() as f32;
+        let pipe_len = (max_cells * bore * 0.45).clamp(head_d * 1.2, head_d * 2.4);
+        z_rear + bore * 0.6 + pipe_len + bore * 2.4
+    };
+    let z_center = if banks.is_empty() { 0.0 } else { z_far * 0.3 };
+    let radius = (head_d.max(span * 0.6 + bore))
+        .max((z_far - z_center) * 0.85)
+        .max(0.05);
+    let center = Vec3::new(0.0, head_d * 0.25, z_center);
     SceneLayout {
         meshes,
         ghost,
@@ -602,7 +732,11 @@ mod tests {
         };
         let l = build_layout(&v8, &[bank_view(8, true), bank_view(8, true)]);
         assert_eq!(l.banks.len(), 2);
-        assert_eq!(l.banks[0].out_sign, -l.banks[1].out_sign);
+        // Mirrored runs: the per-bank fixtures sit on opposite x sides.
+        assert_eq!(
+            l.banks[0].puff_at.x.signum(),
+            -l.banks[1].puff_at.x.signum()
+        );
         assert_eq!(l.banks[0].primaries.len(), 4);
         assert!(l.banks.iter().all(|b| b.turbo.is_some()));
     }
@@ -623,6 +757,21 @@ mod tests {
         v.banks = vec![bv];
         let s = frame_scene(&l, &v, 0.0, 0.3, glam::Mat4::IDENTITY);
         assert!(s.items.iter().any(|i| i.mesh == l.puff && i.translucent));
+    }
+
+    #[test]
+    fn geom_key_detects_engine_swaps() {
+        let m = i4();
+        let mut v = view_of(&m);
+        v.banks = vec![bank_view(12, false)];
+        let k1 = geom_key(&v);
+        assert!(k1 == geom_key(&v));
+        let mut v2 = v.clone();
+        v2.mech.bore = 0.09;
+        assert!(k1 != geom_key(&v2));
+        let mut v3 = v.clone();
+        v3.banks[0].pipe_cells.push((300.0, 101_325.0));
+        assert!(k1 != geom_key(&v3));
     }
 
     #[test]
