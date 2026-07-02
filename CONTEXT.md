@@ -49,6 +49,36 @@ _Avoid_: header, manifold (as the general term)
 The adjustable crank load that lets the engine hold steady-state RPM under throttle.
 _Avoid_: dynamometer (we model the load, not a measurement device)
 
+**Rig**:
+What the crank is loaded by in a session: the Dyno Brake for measurement, or a Car for driving. Exactly one Rig is active at a time.
+_Avoid_: mode, test bench
+
+**Powertrain**:
+The engine plus everything it spins — Clutch, Gearbox, Driveline, and the Car's reflected mass — treated as one rotational system.
+_Avoid_: drivetrain
+
+**Clutch**:
+The dry-friction coupling between the crank and the Gearbox input. It can be open, slipping, or locked; its torque capacity scales with pedal position.
+
+**Gearbox**:
+The ratio-selecting element of the Driveline; exactly one gear (or neutral) is engaged at a time.
+_Avoid_: transmission, tranny
+
+**Driveline**:
+The mechanical path from the Clutch disc to the wheels: Gearbox, final drive, and their lumped torsional compliance.
+_Avoid_: drivetrain, transmission (as the general term)
+
+**Car Config**:
+A declarative data file fully describing one car — mass, gear ratios, final drive, wheel radius, Road Loads — and referencing the Engine Config that powers it. Cars and engines compose by reference, never by embedding.
+_Avoid_: vehicle preset
+
+**Road Load**:
+The speed-dependent force resisting a moving Car: aerodynamic drag plus rolling resistance.
+
+**Assist**:
+A driver aid that operates the driver's own controls — pedals, shifter — the way a human foot or hand would. Assists never act on the Powertrain directly.
+_Avoid_: driving mode, arcade mode
+
 **Cockpit**:
 The instrumentation UI — gauges, oscilloscopes, animated engine cross-section, and controls.
 _Avoid_: dashboard, HUD
@@ -58,3 +88,6 @@ The audio fidelity bar: layout, firing order, and gas geometry produce the right
 
 **Showcase Engine**:
 An engine config that defines v1 acceptance — the BMW S54 inline-6 and a crossplane V8 must both exhibit Correct Character.
+
+**Showcase Car**:
+The Car Config that defines driving acceptance — a BMW E46 M3 around the S54, judged by a benchmark pull (0–100, quarter mile, per-shift rpm drops against published figures) plus ear.
