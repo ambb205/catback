@@ -97,6 +97,12 @@ pub struct ValveConfig {
     pub open_deg: f64,
     pub close_deg: f64,
     pub cd: f64,
+    /// Optional flow-bench table: (lift mm, CFM at 28 inH2O). When present it
+    /// defines effective flow area vs lift directly (subsuming `cd`), which
+    /// captures the high-lift port plateau the geometric curtain misses.
+    /// Published head data pastes in as-is.
+    #[serde(default)]
+    pub flow_table: Option<Vec<(f64, f64)>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
