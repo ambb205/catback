@@ -171,6 +171,16 @@ pub fn spawn(
                 in_buf.clear();
                 for _ in 0..n_in {
                     let flow = pt.step(DT);
+                    if let Some(ts) = pt.engine.turbo_state() {
+                        // Same rule as spool.rs: recirc valves are barely heard.
+                        let vent_key =
+                            if ts.recirc { 0.15 } else { 1.0 } * (ts.vent_kgs + ts.surge_kgs);
+                        chain.turbo = catback_audio::TurboKeys {
+                            shaft_hz: (ts.shaft_rpm / 60.0) as f32,
+                            load: ts.load as f32,
+                            vent: vent_key as f32,
+                        };
+                    }
                     let sig = pt.engine.mic_sample(mic, flow) as f32;
                     in_buf.push(chain.process(sig));
                 }

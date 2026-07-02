@@ -90,6 +90,14 @@ pub fn draw(
                         if let Some(d) = &snap.drive {
                             gauge(ui, big, "ROAD SPEED", "KM/H", d.speed_kmh, 0.0, 300.0, None);
                         }
+                        // The MAP gauge IS the driver's boost gauge on a
+                        // turbo engine: vacuum at idle, boost under load —
+                        // only its range widens.
+                        let map_max = if snap.gauges.turbo.is_some() {
+                            250.0
+                        } else {
+                            110.0
+                        };
                         gauge(
                             ui,
                             small,
@@ -97,7 +105,7 @@ pub fn draw(
                             "KPA",
                             snap.gauges.map_kpa,
                             0.0,
-                            110.0,
+                            map_max,
                             None,
                         );
                         gauge(
@@ -110,6 +118,18 @@ pub fn draw(
                             torque_scale,
                             None,
                         );
+                        if let Some(t) = &snap.gauges.turbo {
+                            gauge(
+                                ui,
+                                small,
+                                "TURBO",
+                                "KRPM",
+                                t.shaft_rpm / 1000.0,
+                                0.0,
+                                (t.shaft_rpm_max / 1000.0).ceil().max(1.0),
+                                Some(t.shaft_rpm_max / 1000.0),
+                            );
+                        }
                     });
                     ui.add_space(10.0);
                     side_panel(ui, snap, controls);
@@ -371,6 +391,7 @@ fn audio_panel(ui: &mut Ui, controls: &mut Controls, mic_label: &str) {
         ui.horizontal(|ui| {
             changed |= knob(ui, "~MOD", &mut a.lf_noise, 0.0, 1.0);
             changed |= knob(ui, "~HF", &mut a.hf_noise, 0.0, 0.5);
+            changed |= knob(ui, "WHINE", &mut a.whine, 0.0, 1.0);
         });
         controls.audio_changed |= changed;
         if !mic_label.is_empty() {
