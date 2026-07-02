@@ -119,7 +119,7 @@ pub fn draw(
             ui.horizontal(|ui| {
                 let scope_w = (ui.available_width() - 300.0).max(300.0);
                 scope(ui, &snap.scope, scope_w);
-                audio_panel(ui, controls);
+                audio_panel(ui, controls, &snap.mic_label);
             });
         });
 }
@@ -356,8 +356,9 @@ fn pressure_tint(c: Color32, p_pa: f32) -> Color32 {
     }
 }
 
-/// Ange-style audio post cluster: five drag-to-adjust knobs.
-fn audio_panel(ui: &mut Ui, controls: &mut Controls) {
+/// Ange-style audio post cluster: five drag-to-adjust knobs, plus the
+/// virtual-mic readout ([M] cycles taps through the gas network).
+fn audio_panel(ui: &mut Ui, controls: &mut Controls, mic_label: &str) {
     ui.vertical(|ui| {
         ui.label(mono("AUDIO", 12.0, DIM));
         let a = &mut controls.audio;
@@ -368,10 +369,13 @@ fn audio_panel(ui: &mut Ui, controls: &mut Controls) {
             changed |= knob(ui, "BRT", &mut a.brightness, 0.0, 2.0);
         });
         ui.horizontal(|ui| {
-            changed |= knob(ui, "~LF", &mut a.lf_noise, 0.0, 0.5);
+            changed |= knob(ui, "~MOD", &mut a.lf_noise, 0.0, 1.0);
             changed |= knob(ui, "~HF", &mut a.hf_noise, 0.0, 0.5);
         });
         controls.audio_changed |= changed;
+        if !mic_label.is_empty() {
+            ui.label(mono(&format!("[M] MIC· {mic_label}"), 11.0, DIM));
+        }
     });
 }
 

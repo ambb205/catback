@@ -91,3 +91,14 @@ An engine config that defines v1 acceptance — the BMW S54 inline-6 and a cross
 
 **Showcase Car**:
 The Car Config that defines driving acceptance — a BMW E46 M3 around the S54, judged by a benchmark pull (0–100, quarter mile, per-shift rpm drops against published figures) plus ear.
+
+**Control Engine**:
+An engine config whose job is diagnostic contrast, not acceptance: an archetype so ordinary that a layperson's ear knows exactly what it should sound like (the commuter inline-4). If it sounds wrong the way a Showcase Engine does, the fault is systemic; if it sounds normal, the fault is in the showcase config. It must stay boring — muffled-realistic, mild — because tuning it to sound interesting destroys its diagnostic value.
+_Avoid_: test engine, demo engine
+
+**Control Car**:
+The Car Config around a Control Engine — an ordinary commuter car. Its benchmark pull asserts loose archetype ballparks, not published figures.
+_Avoid_: mule
+
+**Reference Recording**:
+A pinned real-world audio clip that serves as the ear-truth when judging a config's sound. "Sounds right" means "matches the Reference Recording's kind of sound," which keeps ear-acceptance testable regardless of the listener's car expertise.

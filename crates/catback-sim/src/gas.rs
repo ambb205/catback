@@ -332,6 +332,14 @@ impl Pipe {
         self.cells.iter().map(|c| c.mass).sum()
     }
 
+    /// Pressure (Pa) at a fractional position along the pipe: 0 = inlet cell,
+    /// 1 = outlet cell. Snaps to the nearest cell.
+    pub fn pressure_at(&self, frac: f64) -> f64 {
+        let n = self.cells.len();
+        let i = ((frac.clamp(0.0, 1.0) * (n - 1) as f64).round() as usize).min(n - 1);
+        self.cells[i].pressure()
+    }
+
     /// Per-cell (temperature K, pressure Pa) for the heat view.
     pub fn sample_cells(&self, out: &mut Vec<(f32, f32)>) {
         out.clear();

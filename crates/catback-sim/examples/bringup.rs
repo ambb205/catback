@@ -85,10 +85,11 @@ fn main() {
         };
 
         let flow = pt.step(DT);
+        let sig = pt.engine.audio_signal();
         flow_peak = flow.abs().max(flow_peak);
         flow_rate_peak = ((flow - flow_prev) / DT).abs().max(flow_rate_peak);
         flow_prev = flow;
-        samples.push(shaper.process(flow as f32));
+        samples.push(shaper.process(sig as f32));
 
         if t >= next_report {
             println!(

@@ -32,6 +32,8 @@ pub enum Command {
     Assists(AssistToggles),
     /// Live audio-chain knob change from the cockpit.
     Audio(AudioParams),
+    /// Step the virtual mic through the engine's tap list (±1).
+    MicCycle(i32),
     /// New engine plus its ready-built presentation chain (the app resolves
     /// and loads the impulse response so this thread never touches disk).
     /// The current Rig is kept — engine swaps drop into the same car.
@@ -51,6 +53,8 @@ pub struct UiSnapshot {
     pub assists: Option<AssistToggles>,
     /// A car is loaded (mounted or parked), so `[G]` can swap rigs.
     pub can_toggle_rig: bool,
+    /// Where the virtual mic listens (see `Engine::mic_taps`).
+    pub mic_label: String,
     /// Compute time / simulated time; must stay below 1.0 for real-time audio.
     pub rt_factor: f32,
     pub scope: Vec<f32>,
@@ -73,6 +77,8 @@ pub fn spawn(
         .spawn(move || {
             let mut driver = Driver::default();
             let mut parked_car: Option<Car> = None;
+            let mut mic_taps = pt.engine.mic_taps();
+            let mut mic_idx = 0usize;
             let mut rs = Resampler::new(SIM_RATE, out_rate);
             let mut in_buf: Vec<f32> = Vec::new();
             let mut out_buf: Vec<f32> = Vec::new();
@@ -116,11 +122,18 @@ pub fn spawn(
                         }
                         Command::Assists(a) => driver.assists = a,
                         Command::Audio(p) => chain.set_params(p),
+                        Command::MicCycle(delta) => {
+                            let n = mic_taps.len() as i32;
+                            mic_idx = ((mic_idx as i32 + delta).rem_euclid(n)) as usize;
+                            status = format!("mic: {}", mic_taps[mic_idx].1);
+                        }
                         Command::LoadEngine(cfg, new_chain) => match Engine::from_config(&cfg) {
                             Ok(mut fresh) => {
                                 fresh.carry_from(&pt.engine);
                                 pt.engine = fresh;
                                 chain = *new_chain;
+                                mic_taps = pt.engine.mic_taps();
+                                mic_idx = mic_idx.min(mic_taps.len() - 1);
                                 status = format!("hot-reloaded: {}", pt.engine.name);
                             }
                             Err(e) => status = format!("CONFIG ERROR: {e}"),
@@ -136,6 +149,8 @@ pub fn spawn(
                                     pt.engine = fresh;
                                     pt.rig = Rig::Car(car);
                                     chain = *new_chain;
+                                    mic_taps = pt.engine.mic_taps();
+                                    mic_idx = mic_idx.min(mic_taps.len() - 1);
                                     status = format!("hot-reloaded car: {}", car_cfg.name);
                                 }
                                 (Err(e), _) | (_, Err(e)) => status = format!("CONFIG ERROR: {e}"),
@@ -152,10 +167,12 @@ pub fn spawn(
                 let n_in = rs.needed_input(OUT_CHUNK);
                 let started = Instant::now();
                 driver.apply(&mut pt, n_in as f64 * DT);
+                let mic = mic_taps[mic_idx].0;
                 in_buf.clear();
                 for _ in 0..n_in {
-                    let flow = pt.step(DT) as f32;
-                    in_buf.push(chain.process(flow));
+                    let flow = pt.step(DT);
+                    let sig = pt.engine.mic_sample(mic, flow) as f32;
+                    in_buf.push(chain.process(sig));
                 }
                 out_buf.clear();
                 rs.process(&in_buf, &mut out_buf);
@@ -186,6 +203,7 @@ pub fn spawn(
                         snap.car_name = pt.car().map(|c| c.name.clone()).unwrap_or_default();
                         snap.assists = pt.car().map(|_| driver.assists);
                         snap.can_toggle_rig = pt.car().is_some() || parked_car.is_some();
+                        snap.mic_label = mic_taps[mic_idx].1.clone();
                         snap.rt_factor = rt_ema;
                         snap.status = status.clone();
                         snap.scope.clear();

@@ -1,0 +1,30 @@
+// Commuter Hatch — the Control Car (see CONTEXT.md): an ordinary ~1.1 t
+// economy hatchback around the Commuter 1.8. No published figures; the pull
+// harness asserts loose archetype ballparks instead (0-100 ~9-13 s,
+// quarter ~16.5-19.5 s).
+CarConfig(
+    name: "Commuter Hatch",
+    engine: "engines/i4_commuter.ron",
+
+    mass_kg: 1100.0,
+    wheel_radius_m: 0.30,   // 185/65 R15, loaded
+    drag_cda_m2: 0.66,      // Cd ~0.32 x A ~2.06 m²
+    rolling_coeff: 0.012,
+    brake_force_n: 10000.0, // ~0.9 g
+
+    gearbox: (
+        // Generic FWD five-speed, short final drive.
+        ratios: [3.17, 1.90, 1.39, 1.03, 0.82],
+        final_drive: 4.31,
+        input_inertia_kgm2: 0.015,
+    ),
+    clutch: (
+        capacity_nm: 280.0, // ~1.6x peak torque
+        engage_gate: 0.25,
+    ),
+    driveline: (
+        // Softer FWD halfshafts; shuffle mode lands near the E46's ~12 Hz feel.
+        stiffness_nm_per_rad: 15000.0,
+        damping_nms_per_rad: 110.0,
+    ),
+)

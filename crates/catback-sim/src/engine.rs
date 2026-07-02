@@ -20,6 +20,13 @@ const THROTTLE_SLEW: f64 = 8.0; // fraction per second, smooths input zipper
 /// the noise at the valve, per cylinder, lets the header/collector/muffler
 /// filter it like any other wave, so it stays consistent across engine builds.
 const JET_TURBULENCE: f64 = 0.3;
+/// Per-event exhaust blowdown variability: each valve opening draws one gain
+/// for its whole puff. Per-step jet noise averages out within a puff, so a
+/// motored (DFCO) engine still collapsed to a laser-pure pumping tone; real
+/// engines vary cycle-to-cycle (residuals, seating), which smears that comb
+/// line into sidebands. Fired blowdowns are dominated by combustion
+/// variability, so this mostly shapes overrun.
+const EVENT_JITTER: f64 = 0.15;
 /// IAC valve: max extra area as a fraction of the throttle bore, and its slew rate.
 const IAC_MAX_FRAC: f64 = 0.06;
 const IAC_SLEW: f64 = 2.5;
@@ -41,6 +48,39 @@ pub struct Gauges {
     pub starter: bool,
     pub rev_limit_rpm: f64,
 }
+
+/// A virtual microphone position in the Gas Network, for isolating where a
+/// sound is born vs where it is amplified. `TailFlow` is the normal audio
+/// source — summed tailpipe exit mass flow, what radiates to the far field
+/// (ADR-0001). Every other tap listens to the gauge pressure *inside* one
+/// node, scaled to the chain's nominal input range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MicTap {
+    /// Default audio source: summed collector pressure (see `audio_signal`).
+    HeaderSum,
+    /// Summed tailpipe exit mass flow (the pre-ADR-0010 far-field source).
+    TailFlow,
+    Plenum,
+    /// Intake runner of cylinder 1, valve (closed) end — the quarter-wave antinode.
+    Runner,
+    /// Inside chamber 1. Compression dominates; scaled far down.
+    Chamber,
+    /// The bank's first primary, valve end.
+    Primary(usize),
+    Collector(usize),
+    /// Main exhaust pipe at a percentage of its length.
+    Pipe(usize, u8),
+    /// Muffler expansion chamber.
+    Muffler(usize),
+    /// Last cell before ambient: tailpipe exit if muffled, else pipe outlet.
+    TailExit(usize),
+}
+
+/// Pressure-tap scaling: 10 kPa of AC ≈ 0.1 signal, comparable to tailpipe
+/// flow amplitudes, so the chain and knobs behave the same on every tap.
+const MIC_P_SCALE: f64 = 1e-5;
+/// Chamber compression swings tens of bar; scale so peaks land near ±1.
+const MIC_CHAMBER_SCALE: f64 = 2e-7;
 
 /// Per-frame snapshot for the engine view (see `Engine::view`).
 #[derive(Clone, Debug, Default)]
@@ -108,19 +148,15 @@ pub struct Engine {
 
     pub inputs: Inputs,
     throttle_actual: f64,
-    /// Deceleration fuel cutoff (DFCO): closed throttle at speed = no fuel,
-    /// like any EFI car. Without it every overrun cycle pumps combustible
-    /// mixture into the hot exhaust and decel becomes a continuous explosion.
-    fuel_cut: bool,
-    /// Seconds until the next overrun re-light window opens (see `step`).
-    relight_timer: f64,
-    /// Seconds of fueling left in the current re-light window.
-    relight_window: f64,
-    /// xorshift64* state for re-light scheduling and blowdown turbulence;
+    /// xorshift64* state for blowdown turbulence and event jitter;
     /// fixed seed keeps runs reproducible.
     rng: u64,
     /// Per-chamber white noise draw for this step's blowdown jets.
     jet_w: Vec<f64>,
+    /// Per-chamber blowdown-event gain, drawn once per valve opening.
+    evt_gain: Vec<f64>,
+    /// Whether each exhaust valve was open last step (event-edge detect).
+    evt_open: Vec<bool>,
     torque_ema: f64,
 }
 
@@ -247,11 +283,10 @@ impl Engine {
             rev_limit_rpm: cfg.ignition.rev_limit_rpm,
             inputs: Inputs::default(),
             throttle_actual: 0.0,
-            fuel_cut: false,
-            relight_timer: 0.0,
-            relight_window: 0.0,
             rng: 0xA076_1D64_78BD_642F,
             jet_w: vec![0.0; n],
+            evt_gain: vec![1.0; n],
+            evt_open: vec![false; n],
             torque_ema: 0.0,
             mech,
         })
@@ -267,10 +302,6 @@ impl Engine {
 
     pub fn rpm(&self) -> f64 {
         self.omega * 60.0 / TAU
-    }
-
-    fn rand_unit(&mut self) -> f64 {
-        xorshift_unit(&mut self.rng)
     }
 
     /// Crank state `(θ, ω)`. The engine never integrates these itself — the
@@ -306,48 +337,20 @@ impl Engine {
         self.throttle_actual +=
             (self.inputs.throttle.clamp(0.0, 1.0) - self.throttle_actual).clamp(-slew, slew);
 
-        // DFCO with hysteresis, keyed to the *commanded* throttle. Keying it
-        // to the slewed opening left ~120 ms of fueling into a closing
-        // throttle at speed — those increasingly dilute charges misfired and
-        // dumped into the hot exhaust, so every lift began with an explosion
-        // louder than WOT. The pedal is the ECU's signal; cut with it.
-        let rpm = self.rpm();
-        let pedal = self.inputs.throttle.clamp(0.0, 1.0);
-        if self.fuel_cut {
-            if pedal > 0.05 || rpm < 1500.0 {
-                self.fuel_cut = false;
-                self.relight_window = 0.0;
-            }
-        } else if pedal < 0.02 && rpm > 2200.0 {
-            self.fuel_cut = true;
-            self.relight_timer = 0.25; // settle before the first crackle
-        }
-
-        // Overrun re-light: a fully motored engine collapses to a bare pumping
-        // tone at 6x the cycle frequency — a trumpet note, not a car. Real
-        // overrun crackles: fuel reinstatement blips and residuals re-light
-        // sporadically, and at overrun dilution those charges misfire into
-        // the hot exhaust as burble. Admit a couple of cycles' worth of
-        // charge at random intervals — rate-limited, unlike the continuous
-        // overrun fueling that made decel one long explosion.
-        if self.fuel_cut && self.omega > 1.0 {
-            self.relight_timer -= dt;
-            if self.relight_timer <= 0.0 {
-                self.relight_window = 2.0 * CYCLE / self.omega;
-                self.relight_timer = 0.15 + 0.45 * self.rand_unit();
-            }
-        }
-        let fueling = if self.fuel_cut {
-            self.relight_window > 0.0
-        } else {
-            true
-        };
-        self.relight_window = (self.relight_window - dt).max(0.0);
-
-        // Ambient is an infinite reservoir; inflow is combustible premixed
-        // charge only when fueling (premixed-charge assumption + DFCO).
+        // No deceleration fuel cut, engine-sim-style: the idle circuit never
+        // stops delivering a combustible (tiny, closed-throttle) charge, so
+        // the engine never becomes a pure periodic pump. In-cylinder the
+        // dilute overrun charges burn weakly or misfire (MISFIRE_CHANCE at
+        // high dilution), and misfired charge pops in the hot exhaust —
+        // decel burble at the source. A hard cut (fresh = 0) made a motored
+        // piston pump whose collector-tap tone no downstream stage could
+        // hide, and in-cylinder burn variability cannot help either: at
+        // closed throttle the pump wave is piston displacement, measured
+        // insensitive to weak burns. The decel-explosion failure that once
+        // motivated DFCO is bounded now by the afterburn rate/temperature
+        // caps and the misfire model.
         self.ambient = Volume::new_ambient(1000.0);
-        self.ambient.fresh = if fueling { self.ambient.mass } else { 0.0 };
+        self.ambient.fresh = self.ambient.mass;
 
         let theta_prev = self.theta;
 
@@ -395,7 +398,13 @@ impl Engine {
                 let phi = wrap(self.theta - self.mech.fire_angle(*i), CYCLE);
                 let a_ex = self.exhaust_valve.area(phi);
                 if a_ex > 0.0 {
-                    let a_turb = a_ex * (1.0 + JET_TURBULENCE * self.jet_w[*i]);
+                    if !self.evt_open[*i] {
+                        // New opening: one gain for this whole puff (jet_w is
+                        // fresh white this step, reused to keep borrows simple).
+                        self.evt_open[*i] = true;
+                        self.evt_gain[*i] = 1.0 + EVENT_JITTER * self.jet_w[*i];
+                    }
+                    let a_turb = a_ex * self.evt_gain[*i] * (1.0 + JET_TURBULENCE * self.jet_w[*i]);
                     gas::exchange(
                         &mut self.chambers[*i],
                         primary.inlet_mut(),
@@ -403,6 +412,8 @@ impl Engine {
                         self.exhaust_valve.cd,
                         dt,
                     );
+                } else {
+                    self.evt_open[*i] = false;
                 }
                 primary.step(None, Some(&mut bank.collector), dt);
             }
@@ -471,6 +482,86 @@ impl Engine {
         self.torque_ema += ((t_gas - t_friction) - self.torque_ema) * ema;
 
         (t_gas - t_friction + t_starter, tail_flow)
+    }
+
+    /// The default audio source: summed collector gauge pressure across
+    /// banks, pre-muffler — where the harmonic ladder still exists for the
+    /// exhaust IR to shape (the muffler survives physically as backpressure
+    /// and reflections into the collector). This is Ange's tap point; the
+    /// muffled-timbre job belongs to the IR choice (ADR-0010).
+    pub fn audio_signal(&self) -> f64 {
+        self.banks
+            .iter()
+            .map(|b| (b.collector.pressure() - P_ATM) * MIC_P_SCALE)
+            .sum()
+    }
+
+    /// Every valid mic position for this engine, with display labels, in
+    /// gas-path order. Index 0 is always the default audio source.
+    pub fn mic_taps(&self) -> Vec<(MicTap, String)> {
+        let mut v: Vec<(MicTap, String)> = vec![
+            (MicTap::HeaderSum, "HEADER SUM (DEFAULT)".into()),
+            (MicTap::TailFlow, "TAILPIPE FLOW (FAR FIELD)".into()),
+            (MicTap::Plenum, "INTAKE PLENUM".into()),
+            (MicTap::Runner, "INTAKE RUNNER @ VALVE".into()),
+            (MicTap::Chamber, "CHAMBER 1".into()),
+        ];
+        let many = self.banks.len() > 1;
+        for (bi, bank) in self.banks.iter().enumerate() {
+            let b = |s: String| {
+                if many {
+                    format!("{s} · BANK {}", bi + 1)
+                } else {
+                    s
+                }
+            };
+            v.push((MicTap::Primary(bi), b("EXH PRIMARY @ VALVE".into())));
+            v.push((MicTap::Collector(bi), b("COLLECTOR".into())));
+            for pct in [25u8, 50, 75] {
+                v.push((MicTap::Pipe(bi, pct), b(format!("PIPE @ {pct}%"))));
+            }
+            if bank.muffler.is_some() {
+                v.push((MicTap::Muffler(bi), b("MUFFLER CHAMBER".into())));
+            }
+            v.push((MicTap::TailExit(bi), b("TAIL EXIT".into())));
+        }
+        v
+    }
+
+    /// Sample the selected mic. The engine does not retain the step's tailpipe
+    /// flow, so the caller passes back the value `step_gas` returned; pressure
+    /// taps read the network directly. Invalid bank indices sample silence.
+    pub fn mic_sample(&self, tap: MicTap, tail_flow: f64) -> f64 {
+        let p = |pa: f64| (pa - P_ATM) * MIC_P_SCALE;
+        match tap {
+            MicTap::HeaderSum => self.audio_signal(),
+            MicTap::TailFlow => tail_flow,
+            MicTap::Plenum => p(self.plenum.pressure()),
+            MicTap::Runner => p(self.runners[0].pressure_at(1.0)),
+            MicTap::Chamber => (self.chambers[0].pressure() - P_ATM) * MIC_CHAMBER_SCALE,
+            MicTap::Primary(b) => self
+                .banks
+                .get(b)
+                .and_then(|bk| bk.primaries.first())
+                .map_or(0.0, |(_, pipe)| p(pipe.pressure_at(0.0))),
+            MicTap::Collector(b) => self
+                .banks
+                .get(b)
+                .map_or(0.0, |bk| p(bk.collector.pressure())),
+            MicTap::Pipe(b, pct) => self
+                .banks
+                .get(b)
+                .map_or(0.0, |bk| p(bk.pipe.pressure_at(pct as f64 / 100.0))),
+            MicTap::Muffler(b) => self
+                .banks
+                .get(b)
+                .and_then(|bk| bk.muffler.as_ref())
+                .map_or(0.0, |(v, _)| p(v.pressure())),
+            MicTap::TailExit(b) => self.banks.get(b).map_or(0.0, |bk| match &bk.muffler {
+                Some((_, tailpipe)) => p(tailpipe.pressure_at(1.0)),
+                None => p(bk.pipe.pressure_at(1.0)),
+            }),
+        }
     }
 
     /// Everything the engine view needs for one frame, renderer-agnostic.

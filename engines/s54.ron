@@ -109,10 +109,13 @@ EngineConfig(
         max_rpm: 400.0,
     ),
     audio: (
-        impulse_response: Some("assets/IMreverbs/Parking Garage.wav"),
-        convolution: 0.45,
-        volume: 1.7,
-        lf_noise: 0.1,
+        // Ange's default exhaust IR (a recorded exhaust, not a room), fully
+        // wet like engine-sim runs it. The AGC leveler owns loudness now, so
+        // volume is taste, not muffling compensation.
+        impulse_response: Some("assets/ange/smooth_39.wav"),
+        convolution: 1.0,
+        volume: 1.0,
+        lf_noise: 0.8, // turbulence modulation depth on the flow body
         hf_noise: 0.1,
         brightness: 0.9,
     ),

@@ -1,12 +1,14 @@
-//! Drive acceptance harness for the Showcase Car (ADR-0008/0009): launch and
-//! pull through the gears at WOT, then exercise the two signature clutch
-//! scenarios — stall on a dumped clutch, and the money shift.
+//! Drive acceptance harness (ADR-0008/0009): launch and pull through the
+//! gears at WOT, then exercise the two signature clutch scenarios — stall on
+//! a dumped clutch, and the money shift.
 //!
 //! Reports 0-60 mph / 0-100 km/h, quarter-mile time + trap speed, and the
 //! rpm drop across every shift; writes pull.wav (full wet chain) of the pull.
-//! Judge against the E46 M3's published figures printed at the end.
+//! The Showcase Car (e46_m3.ron) is judged against the published figures in
+//! the printout; the Control Car (commuter.ron) has no published figures, so
+//! it gets hard loose-ballpark asserts instead.
 //!
-//! Usage: cargo run --release -p catback-sim --example pull [-- cars/e46_m3.ron]
+//! Usage: cargo run --release -p catback-sim --example pull [-- cars/e46_m3.ron | cars/commuter.ron]
 
 use catback_audio::{AudioParams, ExhaustChain};
 use catback_sim::{CarConfig, Engine, EngineConfig, GearRequest, Powertrain, DT, SIM_RATE};
@@ -16,7 +18,6 @@ use std::path::{Path, PathBuf};
 const MPH60: f64 = 26.8224; // m/s
 const KMH100: f64 = 100.0 / 3.6;
 const QUARTER_M: f64 = 402.336;
-const SHIFT_RPM: f64 = 7800.0;
 const CLUTCH_OPEN_RATE: f64 = 12.0; // pedal travel per second
 const CLUTCH_CLOSE_RATE: f64 = 6.0;
 const LAUNCH_ENGAGE_RATE: f64 = 1.4;
@@ -41,6 +42,25 @@ fn main() {
     let eng_cfg = EngineConfig::load(&engine_path)
         .unwrap_or_else(|e| panic!("{}: {e}", engine_path.display()));
     println!("=== PULL: {} // {} ===", car_cfg.name, eng_cfg.name);
+
+    // Shift points derive from the engine, not the harness: the E46 shifts at
+    // 7800 with its 8000 limiter, the commuter at 6300 with its 6500.
+    let rev_limit = eng_cfg.ignition.rev_limit_rpm;
+    let shift_rpm = rev_limit - 200.0;
+    // The Control Car carries hard loose-ballpark bands (control-car grill);
+    // the Showcase Car is judged against the published figures by eye.
+    let control = car_cfg.name.contains("Commuter");
+    let (note_60, note_quarter) = if control {
+        (
+            "(econobox archetype; rigid tires = no traction limit)",
+            "(econobox archetype ~16.5-19.5 s)",
+        )
+    } else {
+        (
+            "(E46 M3 ~4.9-5.2; rigid tires = no traction limit)",
+            "(E46 M3 ~13.5 s @ ~171 km/h)",
+        )
+    };
 
     let params = AudioParams {
         volume: eng_cfg.audio.volume as f32,
@@ -104,7 +124,7 @@ fn main() {
             }
             Phase::Driving => {
                 pt.engine.inputs.throttle = 1.0;
-                if rpm >= SHIFT_RPM && gear >= 1 && (gear as usize) < 6 {
+                if rpm >= shift_rpm && gear >= 1 && (gear as usize) < car_cfg.gearbox.ratios.len() {
                     shifts.push((gear, rpm, f64::NAN));
                     phase = Phase::ShiftOpen;
                 }
@@ -131,8 +151,8 @@ fn main() {
             }
         }
 
-        let flow = pt.step(DT) as f32;
-        wav.push(chain.process(flow));
+        pt.step(DT);
+        wav.push(chain.process(pt.engine.audio_signal() as f32));
         t += DT;
 
         let view = pt.car().unwrap().view();
@@ -158,9 +178,9 @@ fn main() {
     let rt = wall.elapsed().as_secs_f64() / t;
 
     println!("\n--- pull results (launch at t={t_launch:.2}s) ---");
-    println!("  0-60 mph : {t_60:6.2} s   (E46 M3 ~4.9-5.2; rigid tires = no traction limit)");
+    println!("  0-60 mph : {t_60:6.2} s   {note_60}");
     println!("  0-100 kmh: {t_100:6.2} s");
-    println!("  1/4 mile : {t_quarter:6.2} s @ {trap_kmh:5.1} km/h   (E46 M3 ~13.5 s @ ~171 km/h)");
+    println!("  1/4 mile : {t_quarter:6.2} s @ {trap_kmh:5.1} km/h   {note_quarter}");
     println!("  peak rpm in pull: {rpm_max_pull:.0}");
     println!("  shifts (gear: rpm at lift -> rpm when locked / expected from ratios):");
     let ratios = &car_cfg.gearbox.ratios;
@@ -176,9 +196,22 @@ fn main() {
     write_wav_mono16(Path::new("pull.wav"), &wav, SIM_RATE);
     println!("  wrote pull.wav ({:.1}s)", wav.len() as f64 * DT);
 
-    // The real car crosses the quarter in 4th: three shifts.
+    // Both cars cross the quarter in 4th: three shifts.
     let pull_ok = !t_100.is_nan() && !t_quarter.is_nan() && shifts.len() >= 3;
     assert!(pull_ok, "pull did not complete: check launch/shift logic");
+    if control {
+        // Wide on purpose: they catch a broken config or solver regression,
+        // not tenths. A fictional car has no tenths to chase.
+        assert!(
+            (9.0..=13.0).contains(&t_100),
+            "Control Car 0-100 km/h {t_100:.2} s outside the 9-13 s econobox band"
+        );
+        assert!(
+            (16.5..=19.5).contains(&t_quarter),
+            "Control Car quarter {t_quarter:.2} s outside the 16.5-19.5 s econobox band"
+        );
+        println!("  control-car ballpark bands: PASS (0-100 in 9-13 s, quarter in 16.5-19.5 s)");
+    }
 
     // ---- scenario 2a: clutch dump at idle, brake held -> stall ----
     // The brake pins the car, the locked driveline pins the crank: rpm must die.
@@ -222,7 +255,7 @@ fn main() {
     // ---- scenario 3: money shift (3rd near redline, grab 2nd) ----
     let mut pt = build(&eng_cfg, &car_cfg);
     catch_and_idle(&mut pt);
-    launch_to(&mut pt, 3, 7300.0);
+    launch_to(&mut pt, 3, 0.92 * rev_limit, shift_rpm);
     let rpm_before = pt.engine.rpm();
     let kmh = pt.car().unwrap().view().speed_kmh;
     // Clutch out, grab 2nd, dump it.
@@ -306,7 +339,7 @@ fn observe(pt: &mut Powertrain, secs: f64) -> (f64, f64, f64) {
 }
 
 /// Scripted launch + upshifts until `gear` is engaged and rpm reaches `rpm_target`.
-fn launch_to(pt: &mut Powertrain, gear: u8, rpm_target: f64) {
+fn launch_to(pt: &mut Powertrain, gear: u8, rpm_target: f64, shift_rpm: f64) {
     pt.car_mut().unwrap().request_gear(GearRequest::Select(1));
     run(pt, 0.2);
     // Slip it out at part throttle, then drive.
@@ -321,7 +354,7 @@ fn launch_to(pt: &mut Powertrain, gear: u8, rpm_target: f64) {
             pt.engine.inputs.throttle = if rpm < 4000.0 { 0.8 } else { 0.3 };
             let c = pt.car_mut().unwrap();
             c.inputs.clutch = (c.inputs.clutch + LAUNCH_ENGAGE_RATE * DT).min(1.0);
-        } else if rpm >= SHIFT_RPM && g < gear {
+        } else if rpm >= shift_rpm && g < gear {
             // Quick scripted shift.
             while pt.car().unwrap().view().clutch > 0.05 {
                 pt.engine.inputs.throttle = 0.0;

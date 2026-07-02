@@ -111,10 +111,11 @@ EngineConfig(
         max_rpm: 350.0,
     ),
     audio: (
-        impulse_response: Some("assets/IMreverbs/Parking Garage.wav"),
-        convolution: 0.45,
-        volume: 1.6,
-        lf_noise: 0.22,
+        // Recorded real-engine IR (Ange's real_engine_0), fully wet.
+        impulse_response: Some("assets/ange/test_engine_14_eq_adjusted_16.wav"),
+        convolution: 1.0,
+        volume: 1.0,
+        lf_noise: 0.9, // turbulence modulation depth on the flow body
         hf_noise: 0.1,
         brightness: 0.9,
     ),

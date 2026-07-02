@@ -73,8 +73,9 @@ fn main() {
         pt.engine.inputs.throttle = if (3.0..7.0).contains(&t) { 1.0 } else { 0.0 };
         let flow = pt.step(DT) as f32;
         flow_sig.push(flow);
-        dry_sig.push(chain_dry.process(flow));
-        wet_sig.push(chain_wet.process(flow));
+        let sig = pt.engine.audio_signal() as f32;
+        dry_sig.push(chain_dry.process(sig));
+        wet_sig.push(chain_wet.process(sig));
         if i % HOP == 0 {
             rpm_log.push(pt.engine.rpm() as f32);
         }

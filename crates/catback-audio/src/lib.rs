@@ -91,7 +91,10 @@ pub struct AudioParams {
     pub volume: f32,
     /// Impulse-response wet mix, 0 (dry) .. 1 (fully convolved).
     pub convolution: f32,
+    /// Turbulence modulation depth on the flow body, 0 (clean) .. 1 (the
+    /// tonal signal is never heard un-modulated).
     pub lf_noise: f32,
+    /// Additive HF hiss riding flow pulsation.
     pub hf_noise: f32,
     /// Scales the dQ/dt radiation term (rasp/edge).
     pub brightness: f32,
@@ -102,54 +105,99 @@ impl Default for AudioParams {
         Self {
             volume: 1.0,
             convolution: 0.65,
-            lf_noise: 0.15,
+            lf_noise: 0.8,
             hf_noise: 0.1,
             brightness: 1.0,
         }
     }
 }
 
-/// Turns raw tailpipe mass flow (kg/s) into a speaker-ready sample:
+/// Turns the engine's audio signal (collector gauge pressure sum, scaled —
+/// see `Engine::audio_signal`) into a speaker-ready sample. Faithful port of
+/// engine-sim's synthesizer (ADR-0010):
 ///
-/// body (DC-blocked flow) + brightness (band-limited dQ/dt radiation term)
-/// + turbulence noise (LF rumble / HF hiss, amplitude-modulated by flow)
-/// → tanh soft clip → output low-pass → impulse-response convolution mix.
+/// jitter → ~1.9 kHz antialias → [clean d/dt × DF_F_MIX × brightness]
+/// + [DC-blocked direct × turbulence modulation] + HF hiss
+/// → fully-wet exhaust-IR convolution (the timbre/EQ stage)
+/// → AGC leveler → volume → tanh → output LP.
+///
+/// The true-scale derivative dominates above ~16 Hz, so the tonal ladder is
+/// coherent at every frequency (low-end oomf included); the noise-modulated
+/// direct term adds LF turbulence texture; the recorded-exhaust IR imposes a
+/// real exhaust's spectral balance and body on that excitation.
 pub struct ExhaustChain {
     params: AudioParams,
     dt: f32,
-    prev_flow: f32,
+    /// Input micro-jitter: short history read at a smoothed random delay.
+    jit_buf: [f32; 16],
+    jit_pos: usize,
+    jit_delay: f32,
+    /// Input antialias (two cascaded poles ≈ 1.9 kHz).
+    aa1: f32,
+    aa2: f32,
+    prev: f32,
     dc_x: f32,
     dc_y: f32,
-    bright_lp: f32,
-    /// Slow mean-flow tracker; noise rides the *pulsation* around it, so
-    /// steady flow makes no noise (a mean-flow-scaled version whooshed like
-    /// wind whenever the throttle opened).
+    /// Slow mean-flow tracker; the HF hiss rides the *pulsation* around it,
+    /// so steady flow makes no hiss (a mean-flow-scaled version whooshed
+    /// like wind whenever the throttle opened).
     flow_dc: f32,
     noise_env: f32,
+    /// Slow mean of pulsation: hiss bed filling gaps between crackle pops.
+    noise_bed: f32,
     rng: u32,
-    noise_lf: f32,
+    mod_lp: f32,
     noise_hf_lp: f32,
     out_lp: f32,
     out_lp2: f32,
+    /// AGC (Ange's leveling filter): fast peak tracker + smoothed gain
+    /// toward LEVELER_TARGET. Normalizes idle vs WOT vs muffled-vs-open
+    /// loudness, so per-engine `volume` is taste, not compensation.
+    lev_peak: f32,
+    lev_gain: f32,
     conv: Option<Convolver>,
 }
 
-const GAIN_FLOW: f32 = 1.5;
-const GAIN_DERIV: f32 = 0.0006;
+/// Ange's crossfade between the derivative term and the direct term. The
+/// derivative is at TRUE d/dt scale, so 0.01 · 2πν ≫ 0.99 for ν ≳ 16 Hz:
+/// the CLEAN derivative dominates the whole audible range (the tonal ladder
+/// stays coherent at every frequency — earlier ports that modulated or
+/// attenuated the low end all read as "motorbike, no oomf"), while the
+/// noise-modulated direct term adds LF texture underneath. The fully-wet
+/// exhaust IR is the EQ that turns this bright excitation into a car.
+const DF_F_MIX: f32 = 0.01;
+/// Two cascaded one-poles ≈ Ange's 1900 Hz Butterworth-4 input antialias:
+/// the tonal input carries no content above ~2 kHz; everything brighter is
+/// noise, jitter sidebands, and the IR.
+const A_AA: f32 = 0.22;
 const MASTER: f32 = 0.65;
-const LF_NOISE_SCALE: f32 = 10.0;
 const HF_NOISE_SCALE: f32 = 1.5;
-/// One-pole coefficients (per 48 kHz sample): brightness LP ~3.5 kHz, mean
-/// flow ~5 Hz, pulsation envelope ~400 Hz (fast enough to burst per blowdown),
-/// LF noise LP ~250 Hz, HF noise split ~1.5 kHz, output ~7.5 kHz ×2 poles.
-const A_BRIGHT: f32 = 0.37;
+/// Max input jitter in samples (~0.15 ms at 48 kHz) and trajectory smoothing.
+const JITTER_SAMPLES: f32 = 7.0;
+const JITTER_SMOOTH: f32 = 0.5;
+/// One-pole coefficients (per 48 kHz sample): mean flow ~15 Hz, pulsation
+/// envelope ~400 Hz (fast enough to burst per blowdown), modulation noise
+/// ~2 kHz, HF hiss split ~1.5 kHz, output ~7.5 kHz ×2 poles.
 /// ~15 Hz: fast enough to track limiter bounce and decel swings (so they
 /// don't read as "pulsation" and roar), slow enough to keep firing pulses.
 const A_FLOW_DC: f32 = 0.002;
 const A_NOISE_ENV: f32 = 0.05;
-const A_NOISE_LF: f32 = 0.032;
+/// Hiss bed: a slow (~0.5 s) mean of pulsation on top of the fast envelope,
+/// so overrun crackle pops leave texture in the gaps between them. Dies with
+/// pulsation — an off engine stays silent (not mean-flow wind).
+const A_NOISE_BED: f32 = 4e-5;
+const BED_GAIN: f32 = 1.0;
+const A_MOD: f32 = 0.23;
+/// Restores unit-ish RMS after the one-pole LP on the modulation noise.
+const MOD_NORM: f32 = 2.8;
 const A_NOISE_HF: f32 = 0.18;
 const A_OUT: f32 = 0.625;
+/// Leveler constants, ported from engine-sim's leveling_filter (target
+/// 30000/32768, gain clamp [1e-5, 1.9], per-sample peak decay 0.999).
+const LEVELER_TARGET: f32 = 0.9;
+const LEVELER_MAX_GAIN: f32 = 1.9;
+const LEVELER_MIN_GAIN: f32 = 1e-5;
+const LEVELER_PEAK_DECAY: f32 = 0.999;
 
 /// Convolution block size at the sim rate (~5 ms latency).
 pub const CONV_BLOCK: usize = 256;
@@ -159,17 +207,24 @@ impl ExhaustChain {
         Self {
             params,
             dt: 1.0 / sim_rate as f32,
-            prev_flow: 0.0,
+            jit_buf: [0.0; 16],
+            jit_pos: 0,
+            jit_delay: 0.0,
+            aa1: 0.0,
+            aa2: 0.0,
+            prev: 0.0,
             dc_x: 0.0,
             dc_y: 0.0,
-            bright_lp: 0.0,
             flow_dc: 0.0,
             noise_env: 0.0,
+            noise_bed: 0.0,
             rng: 0x2545_F491,
-            noise_lf: 0.0,
+            mod_lp: 0.0,
             noise_hf_lp: 0.0,
             out_lp: 0.0,
             out_lp2: 0.0,
+            lev_peak: 0.0,
+            lev_gain: 1.0,
             conv: ir.and_then(|ir| Convolver::new(ir, CONV_BLOCK)),
         }
     }
@@ -190,35 +245,75 @@ impl ExhaustChain {
         self.rng as f32 / u32::MAX as f32 * 2.0 - 1.0
     }
 
-    pub fn process(&mut self, flow_kg_s: f32) -> f32 {
-        let x = flow_kg_s * GAIN_FLOW;
-        self.dc_y = x - self.dc_x + 0.995 * self.dc_y;
-        self.dc_x = x;
+    pub fn process(&mut self, sig: f32) -> f32 {
+        // Input micro-jitter: read the signal history at a smoothed random
+        // fractional delay. Decorrelates successive engine cycles the way
+        // real turbulent propagation does — a pure tone stops being pure.
+        self.jit_buf[self.jit_pos & 15] = sig;
+        let target = JITTER_SAMPLES * 0.5 * (self.white() + 1.0);
+        self.jit_delay += (target - self.jit_delay) * JITTER_SMOOTH;
+        let back = 1.0 + self.jit_delay; // 1..8 samples behind the write
+        let d = back.floor() as usize;
+        let frac = back.fract();
+        let s0 = self.jit_buf[self.jit_pos.wrapping_sub(d) & 15];
+        let s1 = self.jit_buf[self.jit_pos.wrapping_sub(d + 1) & 15];
+        let x = s0 + (s1 - s0) * frac;
+        self.jit_pos = self.jit_pos.wrapping_add(1);
 
-        let deriv = (flow_kg_s - self.prev_flow) / self.dt * GAIN_DERIV;
-        self.prev_flow = flow_kg_s;
-        self.bright_lp += (deriv - self.bright_lp) * A_BRIGHT;
-        let bright = self.bright_lp * self.params.brightness;
+        // Band-limit the tonal input (≈1.9 kHz, as engine-sim does): the IR
+        // receives a clean excitation; brightness above comes from noise,
+        // jitter sidebands, and the IR itself.
+        self.aa1 += (x - self.aa1) * A_AA;
+        self.aa2 += (self.aa1 - self.aa2) * A_AA;
+        let xa = self.aa2;
 
-        self.flow_dc += (flow_kg_s - self.flow_dc) * A_FLOW_DC;
-        let pulsation = (flow_kg_s - self.flow_dc).abs();
+        // DC block ~10 Hz.
+        self.dc_y = xa - self.dc_x + 0.9987 * self.dc_y;
+        self.dc_x = xa;
+        let f = self.dc_y;
+
+        // True-scale derivative — with DF_F_MIX this dominates above ~16 Hz.
+        let deriv = (xa - self.prev) / self.dt;
+        self.prev = xa;
+
+        // Pulsation envelope (fast) + bed (slow mean) drive the HF hiss.
+        self.flow_dc += (sig - self.flow_dc) * A_FLOW_DC;
+        let pulsation = (sig - self.flow_dc).abs();
         self.noise_env = (self.noise_env + (pulsation - self.noise_env) * A_NOISE_ENV).min(0.5);
+        self.noise_bed += (pulsation - self.noise_bed) * A_NOISE_BED;
+        let env = self.noise_env + BED_GAIN * self.noise_bed;
         let w = self.white();
-        self.noise_lf += (w - self.noise_lf) * A_NOISE_LF;
         self.noise_hf_lp += (w - self.noise_hf_lp) * A_NOISE_HF;
         let hf = w - self.noise_hf_lp;
-        let noise = (self.noise_lf * self.params.lf_noise * LF_NOISE_SCALE
-            + hf * self.params.hf_noise * HF_NOISE_SCALE)
-            * self.noise_env;
+        let hiss = hf * self.params.hf_noise * HF_NOISE_SCALE * env;
 
-        let soft = (self.dc_y + bright + noise).tanh();
+        // Ange's mix, verbatim: clean derivative + noise-modulated direct
+        // term (`~MOD` knob = his airNoise). The tonal ladder stays coherent
+        // at ALL frequencies via the derivative; the modulated direct term
+        // is LF texture underneath, and the fully-wet exhaust IR restores
+        // the spectral balance (it is the EQ). No nonlinearity before the
+        // convolution — engine-sim clips only at the very end.
+        self.mod_lp += (w - self.mod_lp) * A_MOD;
+        let depth = self.params.lf_noise.clamp(0.0, 1.0);
+        let modulation = 1.0 - depth + depth * self.mod_lp * MOD_NORM;
+        let v_in =
+            deriv * DF_F_MIX * self.params.brightness + f * modulation * (1.0 - DF_F_MIX) + hiss;
 
-        let mut y = soft;
+        let mut y = v_in;
         if let Some(conv) = &mut self.conv {
             let wet = conv.process(y);
             let mix = self.params.convolution.clamp(0.0, 1.0);
             y = y * (1.0 - mix) + wet * mix;
         }
+        // AGC toward a constant perceived level (Ange's leveling filter).
+        self.lev_peak *= LEVELER_PEAK_DECAY;
+        if y.abs() > self.lev_peak {
+            self.lev_peak = y.abs();
+        }
+        let target =
+            (LEVELER_TARGET / self.lev_peak.max(1e-9)).clamp(LEVELER_MIN_GAIN, LEVELER_MAX_GAIN);
+        self.lev_gain = 0.9 * self.lev_gain + 0.1 * target;
+        y *= self.lev_gain;
         // Soft limiter: IR early reflections can stack hot on pops.
         y = (y * MASTER * self.params.volume).tanh();
         // Band-limit AFTER the last nonlinearity — limiter-generated harmonics
@@ -241,6 +336,10 @@ pub fn load_ir_wav(path: &std::path::Path, target_rate: u32) -> Result<Vec<f32>,
     const MAX_SECONDS: usize = 2;
     /// Imposed decay, dB per second (keeps early reflections, kills ring).
     const TAIL_DECAY_DB_PER_S: f32 = 90.0;
+    /// Decay starts after this grace period: short exhaust IRs (Ange's
+    /// sound library, < ~0.8 s) pass through untouched; multi-second room
+    /// tails still get their high-Q modes tamed.
+    const TAIL_GRACE_S: f32 = 0.3;
     let mut reader =
         hound::WavReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let spec = reader.spec();
@@ -275,7 +374,7 @@ pub fn load_ir_wav(path: &std::path::Path, target_rate: u32) -> Result<Vec<f32>,
     let max_len = MAX_SECONDS * target_rate as usize;
     mono.truncate(max_len);
     for (i, s) in mono.iter_mut().enumerate() {
-        let t = i as f32 / target_rate as f32;
+        let t = (i as f32 / target_rate as f32 - TAIL_GRACE_S).max(0.0);
         *s *= 10f32.powf(-TAIL_DECAY_DB_PER_S * t / 20.0);
     }
     if mono.is_empty() {

@@ -7,7 +7,7 @@ pub mod powertrain;
 pub mod valvetrain;
 
 pub use config::{CarConfig, EngineConfig};
-pub use engine::{BankView, Engine, Gauges, Inputs, ViewState};
+pub use engine::{BankView, Engine, Gauges, Inputs, MicTap, ViewState};
 pub use powertrain::{Car, DriveInputs, DriveView, GearRequest, Powertrain, Rig};
 
 /// Fixed simulation rate. The audio path resamples from this to the device rate.

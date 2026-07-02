@@ -89,7 +89,7 @@ fn main() {
         pt.engine.inputs.throttle = thr;
         let flow = pt.step(DT) as f32;
         flow_sig.push(flow);
-        dry_sig.push(chain_dry.process(flow));
+        dry_sig.push(chain_dry.process(pt.engine.audio_signal() as f32));
         if i % HOP == 0 {
             rpm_log.push(pt.engine.rpm() as f32);
             thr_log.push(thr as f32);

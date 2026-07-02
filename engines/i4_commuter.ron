@@ -1,0 +1,107 @@
+// Commuter 1.8 — the Control Engine (see CONTEXT.md): a deliberately boring,
+// muffled-realistic economy inline-4. Its job is diagnostic contrast — if this
+// sounds like anything other than an ordinary quiet commuter car, the fault is
+// systemic, not in a showcase config. Do NOT tune it to sound interesting.
+// Ear-truth clips: docs/reference-recordings.md.
+//
+// Geometry is the classic undersquare econobox four (Corolla 1ZZ / Civic R18
+// class). Firing order 1-3-4-2, even 180 deg spacing. Mild cams: ~25 deg of
+// overlap vs the S54's ~60 — that plus the big rear muffler IS the boring.
+// audio: must stay identical to s54.ron except volume, so the engine config
+// is the only variable when A/B-ing against the S54 (control-car grill).
+EngineConfig(
+    name: "COMMUTER 1.8 // 1.8L I4",
+    mechanism: CrankSlider((
+        bore_mm: 79.0,
+        stroke_mm: 91.5,
+        rod_mm: 146.0,
+        compression_ratio: 10.0,
+        cylinders: [
+            (fire_deg: 0.0),   // cyl 1
+            (fire_deg: 540.0), // cyl 2
+            (fire_deg: 180.0), // cyl 3
+            (fire_deg: 360.0), // cyl 4
+        ],
+    )),
+    crank: (
+        // Heavy flywheel for its size — commuters buy idle smoothness with inertia.
+        inertia_kgm2: 0.22,
+        friction_constant_nm: 5.0,
+        friction_viscous_nms: 0.04,
+    ),
+    valvetrain: (
+        intake: (
+            diameter_mm: 33.0,
+            max_lift_mm: 8.5,
+            open_deg: 350.0,
+            close_deg: 590.0,
+            cd: 0.65,
+        ),
+        exhaust: (
+            diameter_mm: 28.0,
+            max_lift_mm: 8.0,
+            open_deg: 140.0,
+            close_deg: 375.0,
+            cd: 0.65,
+        ),
+    ),
+    intake: (
+        plenum_volume_l: 2.5,
+        throttle_diameter_mm: 55.0,
+        idle_bleed: 0.0035,
+        idle_rpm_target: 750.0,
+        runner: (
+            // Long, narrow runners: torque-tuned induction, no honk.
+            length_m: 0.40,
+            diameter_mm: 32.0,
+        ),
+    ),
+    exhaust: (
+        banks: [
+            (
+                cylinders: [0, 1, 2, 3],
+                primary: (
+                    length_m: 0.40,
+                    diameter_mm: 35.0,
+                ),
+                collector_volume_l: 0.8,
+                pipe: (
+                    // Full-length underfloor run to the rear muffler.
+                    length_m: 2.6,
+                    diameter_mm: 42.0,
+                ),
+                muffler: Some((
+                    volume_l: 18.0,
+                    absorption: 0.6,
+                    tailpipe: (
+                        length_m: 0.4,
+                        diameter_mm: 38.0,
+                    ),
+                )),
+            ),
+        ],
+    ),
+    ignition: (
+        timing_deg_btdc: 20.0,
+        burn_duration_deg: 55.0,
+        rev_limit_rpm: 6500.0,
+    ),
+    fuel: (
+        afr: 14.7,
+        lhv_mj_per_kg: 44.0,
+        combustion_efficiency: 0.85,
+    ),
+    starter: (
+        torque_nm: 90.0,
+        max_rpm: 400.0,
+    ),
+    audio: (
+        // Identical to s54.ron (volume included) — the chain must not be a variable.
+        impulse_response: Some("assets/ange/smooth_39.wav"),
+        convolution: 1.0,
+        volume: 1.0,
+        lf_noise: 0.8, // turbulence modulation depth — keep equal to s54.ron
+        hf_noise: 0.1,
+        brightness: 0.9,
+    ),
+)

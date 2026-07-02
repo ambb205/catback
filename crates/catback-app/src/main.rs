@@ -280,6 +280,15 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::G)) {
             let _ = self.tx.send(Command::ToggleRig);
         }
+        // Virtual mic: [M] walks the gas network, shift reverses.
+        if ctx.input(|i| i.key_pressed(egui::Key::M)) {
+            let delta = if ctx.input(|i| i.modifiers.shift) {
+                -1
+            } else {
+                1
+            };
+            let _ = self.tx.send(Command::MicCycle(delta));
+        }
 
         let _ = self
             .tx

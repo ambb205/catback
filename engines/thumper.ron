@@ -74,10 +74,10 @@ EngineConfig(
         max_rpm: 450.0,
     ),
     audio: (
-        impulse_response: Some("assets/IMreverbs/Nice Drum Room.wav"),
-        convolution: 0.45,
+        impulse_response: Some("assets/ange/smooth_39.wav"),
+        convolution: 1.0,
         volume: 1.0,
-        lf_noise: 0.12,
+        lf_noise: 0.8, // turbulence modulation depth on the flow body
         hf_noise: 0.14,
         brightness: 1.1,
     ),
