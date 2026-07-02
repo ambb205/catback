@@ -50,6 +50,7 @@ pub fn draw(
     status: &str,
     torque_scale: f64,
     anim_theta: f64,
+    turbo_spin: f64,
 ) {
     let rev_limit = if snap.gauges.rev_limit_rpm > 0.0 {
         snap.gauges.rev_limit_rpm
@@ -67,7 +68,7 @@ pub fn draw(
             header(ui, snap, status);
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                engine_view(ui, vec2(440.0, 440.0), snap, anim_theta);
+                engine_view(ui, vec2(440.0, 440.0), snap, anim_theta, turbo_spin);
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
@@ -146,7 +147,7 @@ pub fn draw(
 
 /// Animated cross-section: crank, rods, pistons, valves, combustion glow —
 /// plus the exhaust runs as live heat strips (per-cell temperature/pressure).
-fn engine_view(ui: &mut Ui, size: Vec2, snap: &UiSnapshot, theta: f64) {
+fn engine_view(ui: &mut Ui, size: Vec2, snap: &UiSnapshot, theta: f64, turbo_spin: f64) {
     use catback_sim::mechanism::CYCLE;
 
     let (resp, p) = ui.allocate_painter(size, Sense::hover());
@@ -309,6 +310,29 @@ fn engine_view(ui: &mut Ui, size: Vec2, snap: &UiSnapshot, theta: f64) {
         );
         let h = 12.0;
         let mut x = x0;
+        if let Some(tb) = &bank.turbo {
+            // Turbine housing: heat-glow circle with a spinning 4-spoke
+            // impeller; a white puff above it on BOV/surge events.
+            let cc = pos2(x + 9.0, y + h * 0.5);
+            p.circle_filled(cc, 9.0, heat_color(tb.outlet_t));
+            p.circle_stroke(cc, 9.0, Stroke::new(1.0, DIM));
+            for k in 0..4 {
+                let a = turbo_spin as f32 + k as f32 * std::f32::consts::FRAC_PI_2;
+                p.line_segment(
+                    [cc, cc + vec2(a.cos(), a.sin()) * 7.0],
+                    Stroke::new(1.5, PANEL),
+                );
+            }
+            if tb.vent > 0.01 {
+                let alpha = ((tb.vent * 6.0).min(1.0) * 200.0) as u8;
+                p.circle_filled(
+                    cc + vec2(2.0, -14.0),
+                    5.0,
+                    Color32::from_rgba_unmultiplied(230, 235, 245, alpha),
+                );
+            }
+            x += 24.0;
+        }
         let coll_w = 16.0;
         p.rect_filled(
             egui::Rect::from_min_size(pos2(x, y), vec2(coll_w, h)),

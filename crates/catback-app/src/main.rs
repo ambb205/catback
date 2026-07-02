@@ -43,6 +43,8 @@ struct App {
     /// UI-side crank angle: advanced by ω each frame, nudged toward the sim's
     /// snapshot so the animation is smooth between ~47 Hz snapshots.
     anim_theta: f64,
+    /// UI-side turbo impeller angle (geared-down display spin; visual only).
+    turbo_spin: f64,
 }
 
 fn config_dir(name: &str) -> PathBuf {
@@ -187,6 +189,7 @@ impl App {
             controls,
             torque_scale: 80.0,
             anim_theta: 0.0,
+            turbo_spin: 0.0,
         })
     }
 
@@ -335,6 +338,16 @@ impl eframe::App for App {
         };
         self.anim_theta = catback_sim::wrap(self.anim_theta + signed * 0.15, cycle);
 
+        // Turbo impeller display spin: real shaft speed is a strobing blur at
+        // frame rate, so show it geared down 50:1 — readable, visual-only.
+        if let Some(tb) = snap.view.banks.iter().find_map(|b| b.turbo.as_ref()) {
+            let disp_rpm = tb.shaft_rpm as f64 / 50.0;
+            self.turbo_spin = catback_sim::wrap(
+                self.turbo_spin + disp_rpm / 60.0 * std::f64::consts::TAU * dt,
+                std::f64::consts::TAU,
+            );
+        }
+
         cockpit::draw(
             ui,
             &snap,
@@ -342,6 +355,7 @@ impl eframe::App for App {
             &self.status,
             self.torque_scale,
             self.anim_theta,
+            self.turbo_spin,
         );
 
         // The cockpit animates continuously.

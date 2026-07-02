@@ -128,6 +128,17 @@ pub struct BankView {
     /// Per pipe cell: (temperature K, pressure Pa).
     pub pipe_cells: Vec<(f32, f32)>,
     pub muffler_t: Option<f32>,
+    pub turbo: Option<TurboBankView>,
+}
+
+/// Per-bank turbo snapshot for the engine view.
+#[derive(Clone, Debug, Default)]
+pub struct TurboBankView {
+    pub shaft_rpm: f32,
+    /// Turbine-outlet temperature — the housing glow.
+    pub outlet_t: f32,
+    /// BOV + surge flow, kg/s — the puff.
+    pub vent: f32,
 }
 
 struct ExhaustBank {
@@ -691,6 +702,11 @@ impl Engine {
                         collector_t: b.collector.temperature() as f32,
                         pipe_cells,
                         muffler_t: b.muffler.as_ref().map(|(v, _)| v.temperature() as f32),
+                        turbo: b.turbo.as_ref().map(|t| TurboBankView {
+                            shaft_rpm: t.shaft_rpm() as f32,
+                            outlet_t: t.outlet.temperature() as f32,
+                            vent: (t.vent_flow + (-t.compressor_flow).max(0.0)) as f32,
+                        }),
                     }
                 })
                 .collect(),
