@@ -19,8 +19,10 @@ const LOAD_EXP: f64 = -0.2;
 /// Spark-ignition heat release: a Wiebe burn started when a chamber crosses
 /// its spark angle, converting the fresh charge to heat over `burn_dur`.
 pub struct Combustion {
-    /// Cycle angle of the spark (rad); 0 = firing TDC, so this is `CYCLE - advance`.
-    spark: f64,
+    /// Fallback advance (deg BTDC) when no curve is configured.
+    timing_deg: f64,
+    /// Optional (rpm, deg BTDC) advance curve, sorted by rpm.
+    curve: Option<Vec<(f64, f64)>>,
     burn_dur: f64,
     /// Heat released per kg of *fuel*, J/kg (already includes efficiency).
     q_fuel: f64,
@@ -61,8 +63,13 @@ const PHI_MAX: f64 = 1.9;
 
 impl Combustion {
     pub fn new(ign: &IgnitionConfig, fuel: &FuelConfig, chambers: usize) -> Self {
+        let curve = ign.timing_curve.clone().map(|mut c| {
+            c.sort_by(|a, b| a.0.total_cmp(&b.0));
+            c
+        });
         Self {
-            spark: wrap(CYCLE - ign.timing_deg_btdc.to_radians(), CYCLE),
+            timing_deg: ign.timing_deg_btdc,
+            curve,
             burn_dur: ign.burn_duration_deg.to_radians(),
             q_fuel: fuel.lhv_mj_per_kg * 1e6 * fuel.combustion_efficiency,
             afr: fuel.afr,
@@ -79,6 +86,16 @@ impl Combustion {
     /// Equivalence ratio at chamber 0's most recent spark.
     pub fn last_phi(&self) -> f64 {
         self.last_phi
+    }
+
+    /// Cycle angle of the spark at engine speed `omega` (rad);
+    /// 0 = firing TDC, so this is `CYCLE - advance`.
+    pub fn spark_angle(&self, omega: f64) -> f64 {
+        let advance = match &self.curve {
+            Some(c) => interp_clamped(c, omega * 60.0 / TAU),
+            None => self.timing_deg,
+        };
+        wrap(CYCLE - advance.to_radians(), CYCLE)
     }
 
     /// Burn duration (cycle rad) at engine state. The config
@@ -128,9 +145,10 @@ impl Combustion {
             self.limit_timer = (self.limit_timer - dt).max(0.0);
         }
         let dphi = phi - phi_prev;
+        let spark = self.spark_angle(omega);
         if self.burns[i].is_none() && ignition_on && omega > 0.0 && self.limit_timer <= 0.0 {
             // Fire if the spark angle was crossed during this step.
-            let to_spark = wrap(self.spark - phi_prev, CYCLE);
+            let to_spark = wrap(spark - phi_prev, CYCLE);
             if to_spark <= dphi {
                 // Combustible fraction: numerically what fresh/mass was under
                 // the single-scalar model, so the tuned constants carry over.
@@ -160,7 +178,7 @@ impl Combustion {
             }
         }
         if let Some(burn) = &mut self.burns[i] {
-            let since = wrap(phi - self.spark, CYCLE);
+            let since = wrap(phi - spark, CYCLE);
             if since > burn.dur || dphi <= 0.0 {
                 self.burns[i] = None;
                 return;
@@ -178,6 +196,19 @@ impl Combustion {
 
 fn wiebe(x: f64) -> f64 {
     1.0 - (-WIEBE_A * x.powf(WIEBE_M + 1.0)).exp()
+}
+
+/// Clamped-ends linear interpolation over sorted (x, y) points.
+fn interp_clamped(pts: &[(f64, f64)], x: f64) -> f64 {
+    match pts.iter().position(|&(px, _)| px >= x) {
+        Some(0) => pts[0].1,
+        None => pts[pts.len() - 1].1,
+        Some(i) => {
+            let (x0, y0) = pts[i - 1];
+            let (x1, y1) = pts[i];
+            y0 + (y1 - y0) * (x - x0) / (x1 - x0).max(1e-12)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -199,6 +230,7 @@ mod tests {
                 burn_duration_deg: 60.0,
                 rev_limit_rpm: 8000.0,
                 limiter_hold_s: 0.1,
+                timing_curve: None,
             },
             &FuelConfig {
                 afr: 14.7,
@@ -241,6 +273,40 @@ mod tests {
         assert!(ch.fuel < 0.35 * f0, "most fuel consumed (q_mult may trim some)");
         let phi = c.last_phi();
         assert!((phi - 1.0).abs() < 0.05, "stoich charge reads phi≈1, got {phi}");
+    }
+
+    fn adv_of(c: &super::Combustion, rpm: f64) -> f64 {
+        let omega = rpm * std::f64::consts::TAU / 60.0;
+        crate::wrap(
+            crate::mechanism::CYCLE - c.spark_angle(omega),
+            crate::mechanism::CYCLE,
+        )
+        .to_degrees()
+    }
+
+    #[test]
+    fn advance_curve_interpolates_and_clamps() {
+        let mut ign = IgnitionConfig {
+            timing_deg_btdc: 24.0,
+            burn_duration_deg: 60.0,
+            rev_limit_rpm: 8000.0,
+            limiter_hold_s: 0.1,
+            timing_curve: Some(vec![(800.0, 10.0), (3000.0, 25.0), (6000.0, 34.0)]),
+        };
+        let fuel = FuelConfig {
+            afr: 14.7,
+            lhv_mj_per_kg: 44.0,
+            combustion_efficiency: 0.85,
+        };
+        let c = super::Combustion::new(&ign, &fuel, 1);
+        assert!((adv_of(&c, 800.0) - 10.0).abs() < 0.1);
+        assert!((adv_of(&c, 1900.0) - 17.5).abs() < 0.2, "midpoint interpolates");
+        assert!((adv_of(&c, 400.0) - 10.0).abs() < 0.1, "clamps below");
+        assert!((adv_of(&c, 9000.0) - 34.0).abs() < 0.1, "clamps above");
+        // No curve → the scalar.
+        ign.timing_curve = None;
+        let c = super::Combustion::new(&ign, &fuel, 1);
+        assert!((adv_of(&c, 3000.0) - 24.0).abs() < 0.1);
     }
 
     #[test]

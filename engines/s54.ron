@@ -96,6 +96,9 @@ EngineConfig(
     ),
     ignition: (
         timing_deg_btdc: 24.0,
+        // Phasing-matched to the pre-coupling tune: keeps the 50%-burn
+        // angle where the fixed timing used to put it at each rpm.
+        timing_curve: Some([(800.0, 10.0), (2500.0, 17.0), (4500.0, 19.0), (7000.0, 21.0)]),
         burn_duration_deg: 50.0,
         rev_limit_rpm: 8000.0,
     ),

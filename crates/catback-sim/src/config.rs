@@ -248,6 +248,11 @@ pub struct IgnitionConfig {
     /// texture (engine-sim ships 0.5 s; that reads slow, we default 0.1).
     #[serde(default = "default_limiter_hold")]
     pub limiter_hold_s: f64,
+    /// Optional advance curve: (rpm, deg BTDC), linear interpolation with
+    /// clamped ends. Overrides `timing_deg_btdc` when present — idle retard
+    /// and mid-range advance are what fixed spark timing can't express.
+    #[serde(default)]
+    pub timing_curve: Option<Vec<(f64, f64)>>,
 }
 
 fn default_limiter_hold() -> f64 {
