@@ -45,6 +45,35 @@ _Avoid_: silencer
 A group of Chambers whose exhaust valves feed one shared collector Volume and tailpipe. The firing spacing *within* a bank shapes the exhaust character (uneven spacing is the crossplane-V8 rumble).
 _Avoid_: header, manifold (as the general term)
 
+**Turbo**:
+A forced-induction unit in the Gas Network: a Turbine and a Compressor coupled by a Turbo Shaft, attached to one Exhaust Bank. Configured per bank, so twins compose on a V8.
+_Avoid_: turbocharger (in code/config), snail
+
+**Turbo Shaft**:
+The rotational state (speed + inertia) coupling a Turbo's Turbine to its Compressor. Turbo lag is this inertia integrating turbine-minus-compressor torque.
+
+**Turbine**:
+The exhaust-side Flow Element of a Turbo: a restrictive orifice between an Exhaust Bank's collector and its pipe that extracts enthalpy from passing gas and feeds the Turbo Shaft. Its pulse-energy extraction is the muffled turbo exhaust note.
+
+**Compressor**:
+The intake-side Flow Element of a Turbo: pumps ambient air into the Charge Volume, capability set by Turbo Shaft speed through an analytic map (no digitized turbo data), consuming shaft power.
+
+**Charge Volume**:
+The Volume between Compressor and throttle — intercooler plus piping. Boost lives here; the Blow-Off Valve protects it.
+
+**Boost**:
+Gauge pressure above atmospheric on the intake side. The cockpit boost gauge reads the plenum, like a real one: vacuum at idle, Boost under load.
+
+**Wastegate**:
+A bypass Flow Element around the Turbine whose opening is servoed to hold the configured boost target.
+
+**Blow-Off Valve**:
+A spring-loaded Flow Element venting the Charge Volume when the throttle closes against Boost — to atmosphere (Vented, the psshh), back to the compressor inlet (Recirc, quiet), or absent (None, which invites Surge).
+_Avoid_: dump valve
+
+**Surge**:
+Flow reversal through the Compressor when charge pressure exceeds what it can sustain at current shaft speed. The resulting limit-cycle oscillation is turbo flutter (chu-chu-chu).
+
 **Dyno Brake**:
 The adjustable crank load that lets the engine hold steady-state RPM under throttle.
 _Avoid_: dynamometer (we model the load, not a measurement device)
