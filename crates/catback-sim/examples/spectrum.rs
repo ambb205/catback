@@ -27,9 +27,7 @@ fn main() {
     let path = std::env::args()
         .nth(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/s54.ron")
-        });
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/s54.ron"));
     let cfg = EngineConfig::load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let mut engine = Engine::from_config(&cfg).expect("build engine");
     println!("=== SPECTRUM ANALYSIS: {} ===", engine.name);
@@ -43,8 +41,15 @@ fn main() {
         brightness: cfg.audio.brightness as f32,
     };
     let ir = cfg.audio.impulse_response.as_ref().and_then(|rel| {
-        let root = path.parent().and_then(|p| p.parent()).unwrap_or(Path::new("."));
-        let ir_path = if Path::new(rel).is_file() { PathBuf::from(rel) } else { root.join(rel) };
+        let root = path
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap_or(Path::new("."));
+        let ir_path = if Path::new(rel).is_file() {
+            PathBuf::from(rel)
+        } else {
+            root.join(rel)
+        };
         catback_audio::load_ir_wav(&ir_path, SIM_RATE).ok()
     });
     let mut chain_wet = ExhaustChain::new(SIM_RATE, params, ir.as_deref());
@@ -79,8 +84,7 @@ fn main() {
     assert!(caught, "engine never caught");
 
     // ---- analyze ----
-    let signals: [(&str, &[f32]); 3] =
-        [("flow", &flow_sig), ("dry", &dry_sig), ("wet", &wet_sig)];
+    let signals: [(&str, &[f32]); 3] = [("flow", &flow_sig), ("dry", &dry_sig), ("wet", &wet_sig)];
     let mut specs: Vec<Vec<Vec<f32>>> = Vec::new();
     for (name, sig) in signals {
         let spec = stft(sig);
@@ -192,7 +196,11 @@ fn stft(sig: &[f32]) -> Vec<Vec<f32>> {
         pos += HOP;
     }
     for m in mags {
-        frames.push(m.iter().map(|v| 20.0 * (v / peak).max(1e-6).log10()).collect());
+        frames.push(
+            m.iter()
+                .map(|v| 20.0 * (v / peak).max(1e-6).log10())
+                .collect(),
+        );
     }
     frames
 }
@@ -205,10 +213,7 @@ fn peaks(frame: &[f32], bin_hz: f32) -> Vec<(f32, f32)> {
     let mut out = Vec::new();
     for b in 3..frame.len() - 3 {
         let v = frame[b];
-        if v > floor + 15.0
-            && v > -70.0
-            && (b - 2..b + 3).all(|k| frame[k] <= v)
-        {
+        if v > floor + 15.0 && v > -70.0 && (b - 2..b + 3).all(|k| frame[k] <= v) {
             out.push((b as f32 * bin_hz, v));
         }
     }

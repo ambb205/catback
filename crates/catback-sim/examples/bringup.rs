@@ -14,9 +14,7 @@ fn main() {
     let path = std::env::args()
         .nth(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/thumper.ron")
-        });
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/thumper.ron"));
     let cfg = EngineConfig::load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let mut engine = Engine::from_config(&cfg).expect("build engine");
     println!("=== {} ===", engine.name);
@@ -29,7 +27,10 @@ fn main() {
         brightness: cfg.audio.brightness as f32,
     };
     let ir = cfg.audio.impulse_response.as_ref().and_then(|rel| {
-        let root = path.parent().and_then(|p| p.parent()).unwrap_or(Path::new("."));
+        let root = path
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap_or(Path::new("."));
         let ir_path = if Path::new(rel).is_file() {
             PathBuf::from(rel)
         } else {
@@ -37,7 +38,11 @@ fn main() {
         };
         match catback_audio::load_ir_wav(&ir_path, SIM_RATE) {
             Ok(ir) => {
-                println!("impulse response: {} ({} samples)", ir_path.display(), ir.len());
+                println!(
+                    "impulse response: {} ({} samples)",
+                    ir_path.display(),
+                    ir.len()
+                );
                 Some(ir)
             }
             Err(e) => {
@@ -101,7 +106,9 @@ fn main() {
     let peak = samples.iter().fold(0.0f32, |a, &s| a.max(s.abs()));
     let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
     println!("audio: peak={peak:.3} rms={rms:.3}   compute RT/DT={rt:.3}");
-    println!("raw tailpipe: |flow| peak={flow_peak:.3} kg/s   |dflow/dt| peak={flow_rate_peak:.0} kg/s²");
+    println!(
+        "raw tailpipe: |flow| peak={flow_peak:.3} kg/s   |dflow/dt| peak={flow_rate_peak:.0} kg/s²"
+    );
     assert!(caught, "engine never caught — tuning needed");
     assert!(rt < 1.0, "sim is slower than real time (RT/DT={rt:.2})");
 
