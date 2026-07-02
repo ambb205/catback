@@ -21,3 +21,26 @@ Purpose: calibrate the "sounds like a souped-up race car" complaint. The S54 is 
 - Cold start, revs, downshifts (exterior, stock): [Stock M3 E46 Exhaust Sound](https://www.youtube.com/watch?v=djKSeSSoDNU)
 - Startup + revs + on-board (stock): [E46 M3 Stock Exhaust (Startup, Revs and On-Board Sound)](https://www.youtube.com/watch?v=u-WuSCRj4nA)
 - POV drive with accelerations (on-board): [E46 M3 Manual - POV Drive - Accelerations - Exhaust Sounds](https://www.youtube.com/watch?v=msYemgwq2XE)
+
+## Turbo I6 / Turbo Sedan (big single, vented BOV) — candidates
+
+Listen for: whine sweeping up with revs under load, a beat of lag before
+boost arrives, a loud *psshh* on every lift and shift, exhaust note
+noticeably smoother/quieter than an NA engine at the same revs. Badge-free
+listening — judge the KIND of sound (search-query candidates; Allen listens
+and pins links):
+
+- "2JZ single turbo pull exhaust" — the big-single spool + psshh archetype
+- "turbo inline 6 dyno pull blow off valve" — spool whine under steady load
+- "turbo flutter no bov chu chu" — the surge flutter reference (the sim's
+  `bov: None` config experiment should sound like this)
+
+## Hot Hatch 1.8T (small turbo, recirc valve) — candidates
+
+Listen for how LITTLE turbo you hear: a faint whoosh on boost, a soft sigh
+(not a psshh) on lift, quick spool with barely any lag. If our turbo
+commuter sounds like a rally car, the turbo model is systemically too loud
+(control doctrine).
+
+- "stock golf gti pov drive" — modern factory hot hatch, recirc valve
+- "stock 1.8t hatchback acceleration interior" — small-turbo whoosh level
