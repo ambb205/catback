@@ -133,6 +133,44 @@ impl Turbo {
         self.boost_target / 1000.0
     }
 
+    pub fn wg_open(&self) -> f64 {
+        self.wg
+    }
+
+    /// Turbine + wastegate for one step. `boost_gauge_pa` is the Charge
+    /// Volume gauge pressure (the engine reads it before the bank loop).
+    /// `self.outlet` is applied by the engine's plena loop, like collectors.
+    pub fn step_exhaust(&mut self, collector: &mut Volume, boost_gauge_pa: f64, dt: f64) {
+        // Wastegate: proportional above the boost target, slewed like an
+        // actuator. A small overboost spike before it settles is physical
+        // (spring preload) and audible — keep it.
+        let err = (boost_gauge_pa - self.boost_target) / (WG_PBAND * self.boost_target);
+        let s = WG_SLEW * dt;
+        self.wg += (err.clamp(0.0, 1.0) - self.wg).clamp(-s, s);
+
+        // Turbine: orifice flow, enthalpy extracted to the shaft; the parcel
+        // arrives in the outlet cooler and calmer (the muffled turbo note).
+        self.w_turbine = 0.0;
+        let (p_up, p_dn) = (collector.pressure(), self.outlet.pressure());
+        if p_up > p_dn {
+            let t_up = collector.temperature();
+            let mdot = gas::orifice_mass_flow(p_up, t_up, p_dn, self.turbine_area, CD);
+            let (dm, h, fresh) = collector.withdraw(mdot * dt);
+            let pr = (p_dn / p_up).clamp(1e-3, 1.0);
+            let w_per_kg = self.eff_t * CP * t_up * (1.0 - pr.powf((GAMMA - 1.0) / GAMMA));
+            self.outlet.deposit(dm, (h - w_per_kg).max(0.1 * h), fresh);
+            self.w_turbine = w_per_kg * dm / dt;
+        } else {
+            // Brief reverse puff (wave reflection); no work either way.
+            gas::exchange(&mut self.outlet, collector, self.turbine_area, CD, dt);
+        }
+
+        // Wastegate bypass around the turbine, collector → outlet.
+        if self.wg > 1e-4 {
+            gas::exchange(collector, &mut self.outlet, self.wg_area * self.wg, CD, dt);
+        }
+    }
+
     /// Compressor + BOV + shaft integration. Uses `w_turbine` from the
     /// previous step's exhaust phase (one-step lag, 20 µs at SIM_RATE).
     pub fn step_intake(
@@ -316,6 +354,90 @@ mod tests {
             charge.pressure() < 1.15 * P_ATM,
             "charge must blow down, got {:.0} Pa",
             charge.pressure()
+        );
+    }
+
+    #[test]
+    fn hot_exhaust_spins_the_shaft_up() {
+        let mut t = Turbo::from_config(&cfg(BovConfig::None)).unwrap();
+        let mut amb = Volume::new_ambient(1000.0);
+        let mut charge = Volume::new_ambient(0.009);
+        let mut sink = Volume::new_ambient(1000.0);
+        for _ in 0..(2.0 / DT) as usize {
+            // A fresh hot high-pressure collector every step: a WOT feed.
+            let mut coll = Volume::new(0.0012, 1.8 * P_ATM, 950.0);
+            t.step_exhaust(&mut coll, 0.0, DT);
+            t.outlet.apply();
+            coll.apply();
+            // Outlet drains to ambient so backpressure doesn't build.
+            gas::exchange(&mut t.outlet, &mut sink, 3.5e-3, 0.8, DT);
+            t.outlet.apply();
+            sink.apply();
+            t.step_intake(&mut amb, &mut charge, P_ATM, DT);
+            amb.apply();
+            charge.apply();
+        }
+        assert!(
+            t.shaft_rpm() > 20_000.0,
+            "2 s of hot flow must spool it, got {:.0} rpm",
+            t.shaft_rpm()
+        );
+        assert!(
+            t.shaft_rpm() <= t.rpm_max() * OVERSPEED + 1.0,
+            "clamped, got {:.0}",
+            t.shaft_rpm()
+        );
+        assert!(
+            charge.pressure() > 1.1 * P_ATM,
+            "spooled shaft must be making boost, got {:.0} Pa",
+            charge.pressure()
+        );
+    }
+
+    #[test]
+    fn turbine_cools_the_gas_it_passes() {
+        let mut t = Turbo::from_config(&cfg(BovConfig::None)).unwrap();
+        let mut coll = Volume::new(0.0012, 2.0 * P_ATM, 900.0);
+        // The sealed collector equalizes with the outlet in ~40 ms, after
+        // which the turbine legitimately extracts nothing — judge the peak.
+        let mut w_peak = 0.0f64;
+        for _ in 0..2000 {
+            t.step_exhaust(&mut coll, 0.0, DT);
+            coll.apply();
+            t.outlet.apply();
+            w_peak = w_peak.max(t.w_turbine);
+        }
+        assert!(
+            t.outlet.temperature() < 890.0,
+            "work extraction leaves the outlet cooler than the feed, got {:.0} K",
+            t.outlet.temperature()
+        );
+        assert!(w_peak > 0.0, "turbine extracted work while flow lasted");
+    }
+
+    #[test]
+    fn wastegate_opens_above_target_and_closes_below() {
+        let mut t = Turbo::from_config(&cfg(BovConfig::None)).unwrap();
+        let mut coll = Volume::new(0.0012, 1.5 * P_ATM, 800.0);
+        for _ in 0..(0.5 / DT) as usize {
+            t.step_exhaust(&mut coll, 120_000.0, DT); // 120 kPa boost > 90 target
+            coll.apply();
+            t.outlet.apply();
+        }
+        assert!(
+            t.wg_open() > 0.9,
+            "well over target: gate open, got {}",
+            t.wg_open()
+        );
+        for _ in 0..(0.5 / DT) as usize {
+            t.step_exhaust(&mut coll, 40_000.0, DT); // under target
+            coll.apply();
+            t.outlet.apply();
+        }
+        assert!(
+            t.wg_open() < 0.1,
+            "under target: gate closed, got {}",
+            t.wg_open()
         );
     }
 
