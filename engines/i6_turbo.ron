@@ -1,0 +1,111 @@
+// Turbo I6 — the turbo-phase Showcase Engine (see CONTEXT.md): a generic
+// ~3.0 L inline-6 with one deliberately BIG single turbo. No badge; the bar
+// is archetype character (docs/reference-recordings.md): real lag, loud
+// vented BOV, prominent whine. Tuning contract: examples/spool.rs bands.
+EngineConfig(
+    name: "TURBO I6 // 3.0L SINGLE",
+    mechanism: CrankSlider((
+        bore_mm: 84.0,
+        stroke_mm: 90.0,
+        rod_mm: 145.0,
+        compression_ratio: 9.0, // boosted engines run low static CR
+        cylinders: [
+            (fire_deg: 0.0),   // 1-5-3-6-2-4
+            (fire_deg: 480.0),
+            (fire_deg: 240.0),
+            (fire_deg: 600.0),
+            (fire_deg: 120.0),
+            (fire_deg: 360.0),
+        ],
+    )),
+    crank: (
+        inertia_kgm2: 0.24,
+        friction_constant_nm: 9.0,
+        friction_viscous_nms: 0.055,
+    ),
+    valvetrain: (
+        // Mild overlap: big overlap + boost blows fresh charge straight
+        // through to a hot turbine (afterburn chaos).
+        intake: (
+            diameter_mm: 36.0,
+            max_lift_mm: 9.5,
+            open_deg: 350.0,
+            close_deg: 592.0,
+            cd: 0.65,
+        ),
+        exhaust: (
+            diameter_mm: 30.0,
+            max_lift_mm: 9.0,
+            open_deg: 138.0,
+            close_deg: 372.0,
+            cd: 0.65,
+        ),
+    ),
+    intake: (
+        plenum_volume_l: 3.5,
+        throttle_diameter_mm: 70.0,
+        idle_bleed: 0.0030,
+        idle_rpm_target: 800.0,
+        runner: (
+            length_m: 0.32,
+            diameter_mm: 38.0,
+        ),
+    ),
+    exhaust: (
+        banks: [
+            (
+                cylinders: [0, 1, 2, 3, 4, 5],
+                primary: (
+                    length_m: 0.45,
+                    diameter_mm: 38.0,
+                ),
+                collector_volume_l: 1.2,
+                pipe: (
+                    // Fat downpipe/catback behind the turbine.
+                    length_m: 2.8,
+                    diameter_mm: 70.0,
+                ),
+                muffler: Some((
+                    volume_l: 14.0,
+                    absorption: 0.0,
+                    tailpipe: (
+                        length_m: 0.5,
+                        diameter_mm: 60.0,
+                    ),
+                )),
+                turbo: Some((
+                    shaft: (inertia_kgm2: 0.00015, friction_nms: 0.000002, rpm_max: 140000.0),
+                    compressor: (pr_max: 2.6, flow_max_kgs: 0.30, efficiency: 0.72),
+                    turbine: (area_mm2: 1200.0, efficiency: 0.65),
+                    wastegate: (boost_target_kpa: 90.0, area_mm2: 800.0),
+                    bov: Vented((threshold_kpa: 20.0, area_mm2: 400.0)),
+                    charge_volume_l: 9.0,
+                    intercooler_effectiveness: 0.75,
+                )),
+            ),
+        ],
+    ),
+    ignition: (
+        timing_deg_btdc: 16.0, // boosted charge burns fast; conservative timing
+        burn_duration_deg: 50.0,
+        rev_limit_rpm: 7000.0,
+    ),
+    fuel: (
+        afr: 14.7,
+        lhv_mj_per_kg: 44.0,
+        combustion_efficiency: 0.85,
+    ),
+    starter: (
+        torque_nm: 130.0,
+        max_rpm: 400.0,
+    ),
+    audio: (
+        impulse_response: Some("assets/ange/smooth_39.wav"),
+        convolution: 1.0,
+        volume: 1.0,
+        lf_noise: 0.8,
+        hf_noise: 0.1,
+        brightness: 0.9,
+        whine: 0.5,
+    ),
+)

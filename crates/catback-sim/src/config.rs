@@ -34,6 +34,9 @@ pub struct AudioConfig {
     pub lf_noise: f64,
     pub hf_noise: f64,
     pub brightness: f64,
+    /// Turbo whine level, 0..1 (chain-synthesized from shaft state,
+    /// ADR-0012). NA engines leave this 0.
+    pub whine: f64,
 }
 
 impl Default for AudioConfig {
@@ -45,6 +48,7 @@ impl Default for AudioConfig {
             lf_noise: 0.15,
             hf_noise: 0.1,
             brightness: 1.0,
+            whine: 0.0,
         }
     }
 }
@@ -129,6 +133,11 @@ pub struct ExhaustBankConfig {
     /// Optional muffler at the end of the pipe; `None` is a straight pipe.
     #[serde(default)]
     pub muffler: Option<MufflerConfig>,
+    /// Optional Turbo on this bank (ADR-0011). The turbine sits between this
+    /// bank's collector and its pipe; every turbo's compressor feeds the
+    /// engine's single shared Charge Volume.
+    #[serde(default)]
+    pub turbo: Option<TurboConfig>,
 }
 
 /// An expansion chamber plus exit tailpipe. The area mismatch reflects pulse
@@ -140,6 +149,76 @@ pub struct MufflerConfig {
     pub volume_l: f64,
     pub absorption: f64,
     pub tailpipe: PipeConfig,
+}
+
+/// One Turbo: turbine + compressor coupled by a shaft state (ADR-0011).
+/// All values are starting points to be tuned against `examples/spool.rs`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TurboConfig {
+    pub shaft: TurboShaftConfig,
+    pub compressor: CompressorConfig,
+    pub turbine: TurbineConfig,
+    pub wastegate: WastegateConfig,
+    /// `None` invites Surge (flutter) on lift; Vented is the loud psshh.
+    #[serde(default)]
+    pub bov: BovConfig,
+    /// Intercooler + piping between compressor and throttle. Boost lives here.
+    pub charge_volume_l: f64,
+    /// 0 = no intercooling, 1 = charge cools hard toward ambient.
+    pub intercooler_effectiveness: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TurboShaftConfig {
+    pub inertia_kgm2: f64,
+    /// Viscous bearing drag, Nm·s/rad.
+    pub friction_nms: f64,
+    pub rpm_max: f64,
+}
+
+/// Analytic compressor map: capable pressure ratio rises with shaft speed²
+/// and the flow relaxes toward conductance × (capable − actual head).
+/// Deliberately not digitized turbo data (no badges).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CompressorConfig {
+    /// Pressure ratio the map tops out at, at rpm_max and zero flow.
+    pub pr_max: f64,
+    /// Flow at rpm_max into an ambient-pressure receiver, kg/s.
+    pub flow_max_kgs: f64,
+    pub efficiency: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TurbineConfig {
+    pub area_mm2: f64,
+    pub efficiency: f64,
+}
+
+/// Bypass around the turbine, servoed to hold the boost target.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WastegateConfig {
+    /// Gauge pressure in the Charge Volume the gate holds, kPa.
+    pub boost_target_kpa: f64,
+    pub area_mm2: f64,
+}
+
+/// Blow-Off Valve on the Charge Volume. Gas-path-wise Vented and Recirc are
+/// identical (the compressor inlet IS ambient in this network); they differ
+/// in the chain: Recirc suppresses the vent voice (quiet, like real
+/// economy-car recirc valves).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub enum BovConfig {
+    #[default]
+    None,
+    Vented(BovValveConfig),
+    Recirc(BovValveConfig),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BovValveConfig {
+    /// Opens when (charge − plenum) differential exceeds this, kPa.
+    pub threshold_kpa: f64,
+    pub area_mm2: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

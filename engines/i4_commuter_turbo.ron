@@ -1,0 +1,113 @@
+// Commuter 1.8T — the Turbo Control Engine (see CONTEXT.md): the NA commuter
+// with a small, fast-spooling turbo and a RECIRCULATING valve, which is why
+// real economy turbos never psshh. Keep it boring; its diagnostic value dies
+// if it gets tuned interesting. Everything not turbo-related stays identical
+// to i4_commuter.ron so the turbo is the only variable. Tuning contract:
+// examples/spool.rs bands.
+EngineConfig(
+    name: "COMMUTER 1.8T // 1.8L I4 TURBO",
+    mechanism: CrankSlider((
+        bore_mm: 79.0,
+        stroke_mm: 91.5,
+        rod_mm: 146.0,
+        compression_ratio: 9.5, // was 10.0 NA — mild boost headroom
+        cylinders: [
+            (fire_deg: 0.0),   // cyl 1
+            (fire_deg: 540.0), // cyl 2
+            (fire_deg: 180.0), // cyl 3
+            (fire_deg: 360.0), // cyl 4
+        ],
+    )),
+    crank: (
+        // Heavy flywheel for its size — commuters buy idle smoothness with inertia.
+        inertia_kgm2: 0.22,
+        friction_constant_nm: 5.0,
+        friction_viscous_nms: 0.04,
+    ),
+    valvetrain: (
+        intake: (
+            diameter_mm: 33.0,
+            max_lift_mm: 8.5,
+            open_deg: 350.0,
+            close_deg: 590.0,
+            cd: 0.65,
+        ),
+        exhaust: (
+            diameter_mm: 28.0,
+            max_lift_mm: 8.0,
+            open_deg: 140.0,
+            close_deg: 375.0,
+            cd: 0.65,
+        ),
+    ),
+    intake: (
+        plenum_volume_l: 2.5,
+        throttle_diameter_mm: 55.0,
+        idle_bleed: 0.0035,
+        idle_rpm_target: 750.0,
+        runner: (
+            // Long, narrow runners: torque-tuned induction, no honk.
+            length_m: 0.40,
+            diameter_mm: 32.0,
+        ),
+    ),
+    exhaust: (
+        banks: [
+            (
+                cylinders: [0, 1, 2, 3],
+                primary: (
+                    length_m: 0.40,
+                    diameter_mm: 35.0,
+                ),
+                collector_volume_l: 0.8,
+                pipe: (
+                    // Full-length underfloor run to the rear muffler.
+                    length_m: 2.6,
+                    diameter_mm: 42.0,
+                ),
+                muffler: Some((
+                    volume_l: 18.0,
+                    absorption: 0.6,
+                    tailpipe: (
+                        length_m: 0.4,
+                        diameter_mm: 38.0,
+                    ),
+                )),
+                turbo: Some((
+                    shaft: (inertia_kgm2: 0.000025, friction_nms: 0.000001, rpm_max: 200000.0),
+                    compressor: (pr_max: 1.9, flow_max_kgs: 0.12, efficiency: 0.70),
+                    turbine: (area_mm2: 550.0, efficiency: 0.62),
+                    wastegate: (boost_target_kpa: 55.0, area_mm2: 400.0),
+                    bov: Recirc((threshold_kpa: 15.0, area_mm2: 250.0)),
+                    charge_volume_l: 5.0,
+                    intercooler_effectiveness: 0.70,
+                )),
+            ),
+        ],
+    ),
+    ignition: (
+        timing_deg_btdc: 18.0, // was 20.0 NA — pulled for boost
+        burn_duration_deg: 55.0,
+        rev_limit_rpm: 6500.0,
+    ),
+    fuel: (
+        afr: 14.7,
+        lhv_mj_per_kg: 44.0,
+        combustion_efficiency: 0.85,
+    ),
+    starter: (
+        torque_nm: 90.0,
+        max_rpm: 400.0,
+    ),
+    audio: (
+        // Identical to i4_commuter.ron except whine — the chain must not be
+        // a variable (control doctrine).
+        impulse_response: Some("assets/ange/smooth_39.wav"),
+        convolution: 1.0,
+        volume: 1.0,
+        lf_noise: 0.8,
+        hf_noise: 0.1,
+        brightness: 0.9,
+        whine: 0.15, // subtle — small turbos whisper
+    ),
+)
