@@ -1,0 +1,29 @@
+// Turbo Sedan — the turbo-phase showcase car: a generic ~1.55 t RWD sports
+// sedan around the Turbo I6. No badge, no published figures; pull.rs asserts
+// archetype bands (0-100 4.0-6.5 s, quarter 12.5-15.0 s). Rigid tires mean
+// no traction limit, so it launches unrealistically clean — same caveat as
+// the E46 (ADR-0008).
+CarConfig(
+    name: "Turbo Sedan",
+    engine: "engines/i6_turbo.ron",
+
+    mass_kg: 1680.0, // modern turbo sedans are heavy; also keeps the quarter honest
+    wheel_radius_m: 0.318,  // 255/40 R18
+    drag_cda_m2: 0.70,
+    rolling_coeff: 0.012,
+    brake_force_n: 16000.0,
+
+    gearbox: (
+        ratios: [4.06, 2.40, 1.58, 1.19, 1.00, 0.87],
+        final_drive: 3.15,
+        input_inertia_kgm2: 0.02,
+    ),
+    clutch: (
+        capacity_nm: 700.0, // ~1.5x boosted peak torque
+        engage_gate: 0.25,
+    ),
+    driveline: (
+        stiffness_nm_per_rad: 24000.0,
+        damping_nms_per_rad: 180.0,
+    ),
+)

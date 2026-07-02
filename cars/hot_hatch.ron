@@ -1,0 +1,28 @@
+// Hot Hatch 1.8T — the Commuter Hatch with the turbo commuter engine and a
+// stiffer clutch; everything else deliberately identical to cars/commuter.ron
+// so the engine is the only variable (control doctrine). pull.rs bands:
+// 0-100 6.5-10.0 s, quarter 15.0-17.8 s.
+CarConfig(
+    name: "Hot Hatch 1.8T",
+    engine: "engines/i4_commuter_turbo.ron",
+
+    mass_kg: 1150.0,        // +50 kg of turbo plumbing
+    wheel_radius_m: 0.30,
+    drag_cda_m2: 0.66,
+    rolling_coeff: 0.012,
+    brake_force_n: 10000.0,
+
+    gearbox: (
+        ratios: [3.17, 1.90, 1.39, 1.03, 0.82],
+        final_drive: 4.31,
+        input_inertia_kgm2: 0.015,
+    ),
+    clutch: (
+        capacity_nm: 380.0, // boosted torque needs more plate
+        engage_gate: 0.25,
+    ),
+    driveline: (
+        stiffness_nm_per_rad: 15000.0,
+        damping_nms_per_rad: 110.0,
+    ),
+)

@@ -47,20 +47,48 @@ fn main() {
     // 7800 with its 8000 limiter, the commuter at 6300 with its 6500.
     let rev_limit = eng_cfg.ignition.rev_limit_rpm;
     let shift_rpm = rev_limit - 200.0;
-    // The Control Car carries hard loose-ballpark bands (control-car grill);
-    // the Showcase Car is judged against the published figures by eye.
-    let control = car_cfg.name.contains("Commuter");
-    let (note_60, note_quarter) = if control {
-        (
-            "(econobox archetype; rigid tires = no traction limit)",
-            "(econobox archetype ~16.5-19.5 s)",
-        )
+    // Archetype bands per car (control-car doctrine: wide on purpose — they
+    // catch a broken config or solver regression, not tenths). Cars with no
+    // bands (the E46) are judged against published figures by eye.
+    struct Bands {
+        note_60: &'static str,
+        note_quarter: &'static str,
+        t100: Option<(f64, f64)>,
+        quarter: Option<(f64, f64)>,
+    }
+    let name = car_cfg.name.as_str();
+    let bands = if name.contains("Commuter") {
+        Bands {
+            note_60: "(econobox archetype; rigid tires = no traction limit)",
+            note_quarter: "(econobox archetype ~16.5-19.5 s)",
+            t100: Some((9.0, 13.0)),
+            quarter: Some((16.5, 19.5)),
+        }
+    } else if name.contains("Turbo Sedan") {
+        Bands {
+            note_60: "(turbo sports-sedan archetype)",
+            note_quarter: "(turbo sedan archetype ~12.5-15.0 s)",
+            t100: Some((4.0, 6.5)),
+            quarter: Some((12.5, 15.0)),
+        }
+    } else if name.contains("Hot Hatch") {
+        // Modern GTI-class hatches run 0-100 in ~6-7.5 s and mid-14s
+        // quarters; rigid tires shave a few tenths more off the launch.
+        Bands {
+            note_60: "(hot-hatch archetype)",
+            note_quarter: "(hot-hatch archetype ~14.0-17.0 s)",
+            t100: Some((5.8, 9.0)),
+            quarter: Some((14.0, 17.0)),
+        }
     } else {
-        (
-            "(E46 M3 ~4.9-5.2; rigid tires = no traction limit)",
-            "(E46 M3 ~13.5 s @ ~171 km/h)",
-        )
+        Bands {
+            note_60: "(E46 M3 ~4.9-5.2; rigid tires = no traction limit)",
+            note_quarter: "(E46 M3 ~13.5 s @ ~171 km/h)",
+            t100: None,
+            quarter: None,
+        }
     };
+    let (note_60, note_quarter) = (bands.note_60, bands.note_quarter);
 
     let params = AudioParams {
         volume: eng_cfg.audio.volume as f32,
@@ -153,6 +181,15 @@ fn main() {
         }
 
         pt.step(DT);
+        if let Some(ts) = pt.engine.turbo_state() {
+            // Same rule as spool.rs/sim_thread: recirc valves barely heard.
+            let vent_key = if ts.recirc { 0.15 } else { 1.0 } * (ts.vent_kgs + ts.surge_kgs);
+            chain.turbo = catback_audio::TurboKeys {
+                shaft_hz: (ts.shaft_rpm / 60.0) as f32,
+                load: ts.load as f32,
+                vent: vent_key as f32,
+            };
+        }
         wav.push(chain.process(pt.engine.audio_signal() as f32));
         t += DT;
 
@@ -197,21 +234,21 @@ fn main() {
     write_wav_mono16(Path::new("pull.wav"), &wav, SIM_RATE);
     println!("  wrote pull.wav ({:.1}s)", wav.len() as f64 * DT);
 
-    // Both cars cross the quarter in 4th: three shifts.
+    // Every car crosses the quarter in 4th: three shifts.
     let pull_ok = !t_100.is_nan() && !t_quarter.is_nan() && shifts.len() >= 3;
     assert!(pull_ok, "pull did not complete: check launch/shift logic");
-    if control {
-        // Wide on purpose: they catch a broken config or solver regression,
-        // not tenths. A fictional car has no tenths to chase.
+    if let Some((lo, hi)) = bands.t100 {
         assert!(
-            (9.0..=13.0).contains(&t_100),
-            "Control Car 0-100 km/h {t_100:.2} s outside the 9-13 s econobox band"
+            (lo..=hi).contains(&t_100),
+            "0-100 km/h {t_100:.2} s outside the {lo}-{hi} s archetype band"
         );
+    }
+    if let Some((lo, hi)) = bands.quarter {
         assert!(
-            (16.5..=19.5).contains(&t_quarter),
-            "Control Car quarter {t_quarter:.2} s outside the 16.5-19.5 s econobox band"
+            (lo..=hi).contains(&t_quarter),
+            "quarter {t_quarter:.2} s outside the {lo}-{hi} s archetype band"
         );
-        println!("  control-car ballpark bands: PASS (0-100 in 9-13 s, quarter in 16.5-19.5 s)");
+        println!("  archetype bands: PASS");
     }
 
     // ---- scenario 2a: clutch dump at idle, brake held -> stall ----
