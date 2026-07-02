@@ -2,6 +2,7 @@ use crate::combustion::Combustion;
 use crate::config::EngineConfig;
 use crate::gas::{self, Volume, P_ATM, T_ATM};
 use crate::mechanism::{self, Mechanism, CYCLE};
+use crate::turbo::Turbo;
 use crate::valvetrain::Valve;
 use crate::wrap;
 use std::f64::consts::{PI, TAU};
@@ -47,6 +48,27 @@ pub struct Gauges {
     pub ignition: bool,
     pub starter: bool,
     pub rev_limit_rpm: f64,
+    /// `Some` when the engine has a Turbo.
+    pub turbo: Option<TurboState>,
+}
+
+/// Aggregated turbo telemetry for gauges, harnesses, and the audio keys.
+#[derive(Clone, Debug, Default)]
+pub struct TurboState {
+    pub shaft_rpm: f64,
+    pub shaft_rpm_max: f64,
+    /// Charge Volume gauge pressure, kPa (the plenum is the driver's gauge).
+    pub boost_kpa: f64,
+    pub boost_target_kpa: f64,
+    /// Whine key, 0..1 (max across turbos).
+    pub load: f64,
+    pub vent_kgs: f64,
+    /// Surge backflow magnitude, kg/s (summed): the flutter key.
+    pub surge_kgs: f64,
+    pub outlet_t: f64,
+    pub wastegate: f64,
+    /// True when every BOV present recirculates (chain quiets the vent voice).
+    pub recirc: bool,
 }
 
 /// A virtual microphone position in the Gas Network, for isolating where a
@@ -111,6 +133,9 @@ struct ExhaustBank {
     pipe: gas::Pipe,
     /// Expansion chamber + exit tailpipe; `None` = straight pipe to ambient.
     muffler: Option<(Volume, gas::Pipe)>,
+    /// Turbine + shaft + this bank's compressor (ADR-0011); the compressor
+    /// feeds the engine's shared `charge` volume.
+    turbo: Option<Turbo>,
 }
 
 /// A running engine: mechanism + fixed-wiring gas network + combustion.
@@ -126,6 +151,12 @@ pub struct Engine {
 
     ambient: Volume,
     plenum: Volume,
+    /// Shared Charge Volume when any bank has a Turbo (intercooler + piping);
+    /// the throttle draws from it instead of ambient. `None` = NA: today's
+    /// exact wiring, zero new elements.
+    charge: Option<Volume>,
+    /// Intercooler strength: charge cools toward ambient at this rate (1/s).
+    charge_cool_rate: f64,
     /// One intake runner per chamber (plenum → valve end).
     runners: Vec<gas::Pipe>,
     banks: Vec<ExhaustBank>,
@@ -237,6 +268,7 @@ impl Engine {
                             ))
                         })
                         .transpose()?,
+                    turbo: b.turbo.as_ref().map(Turbo::from_config).transpose()?,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -252,6 +284,26 @@ impl Engine {
             })
             .collect::<Result<Vec<_>, String>>()?;
         let throttle_d = cfg.intake.throttle_diameter_mm / 1000.0;
+        // One shared Charge Volume for however many turbos exist (twins on a
+        // V8 both feed it); sized by the first turbo config found.
+        let turbo_cfgs: Vec<_> = cfg
+            .exhaust
+            .banks
+            .iter()
+            .filter_map(|b| b.turbo.as_ref())
+            .collect();
+        let (charge, charge_cool_rate) = match turbo_cfgs.first() {
+            Some(tc) => {
+                if tc.charge_volume_l <= 0.0 {
+                    return Err("turbo charge_volume_l must be positive".into());
+                }
+                (
+                    Some(Volume::new_ambient(tc.charge_volume_l / 1000.0)),
+                    12.0 * tc.intercooler_effectiveness.clamp(0.0, 1.0),
+                )
+            }
+            None => (None, 0.0),
+        };
         let chambers = (0..n)
             .map(|i| {
                 let mut v = Volume::new_ambient(mech.volume(i, 0.0));
@@ -265,6 +317,8 @@ impl Engine {
             omega: 0.0,
             ambient: Volume::new_ambient(1000.0),
             plenum: Volume::new_ambient(cfg.intake.plenum_volume_l / 1000.0),
+            charge,
+            charge_cool_rate,
             runners,
             banks,
             chambers,
@@ -364,13 +418,21 @@ impl Engine {
         let thr_area = self.throttle_area
             * (self.idle_bleed + (1.0 - self.idle_bleed) * self.throttle_actual)
             + self.throttle_area * IAC_MAX_FRAC * self.iac;
-        gas::exchange(
-            &mut self.ambient,
-            &mut self.plenum,
-            thr_area,
-            THROTTLE_CD,
-            dt,
-        );
+        // Turbo intake phase: compressors pump ambient into the shared
+        // charge volume; the BOV protects it; shafts integrate (ADR-0011).
+        let plenum_p = self.plenum.pressure();
+        if let Some(charge) = &mut self.charge {
+            for bank in &mut self.banks {
+                if let Some(t) = &mut bank.turbo {
+                    t.step_intake(&mut self.ambient, charge, plenum_p, dt);
+                }
+            }
+        }
+        let intake_src: &mut Volume = match &mut self.charge {
+            Some(c) => c,
+            None => &mut self.ambient,
+        };
+        gas::exchange(intake_src, &mut self.plenum, thr_area, THROTTLE_CD, dt);
         // Intake: plenum → runner (inertial inlet) … runner outlet → valve → chamber.
         for i in 0..self.chambers.len() {
             let phi = wrap(self.theta - self.mech.fire_angle(i), CYCLE);
@@ -393,6 +455,7 @@ impl Engine {
             *w = 2.0 * xorshift_unit(&mut self.rng) - 1.0;
         }
         let mut tail_flow = 0.0;
+        let boost_gauge = self.charge.as_ref().map_or(0.0, |c| c.pressure() - P_ATM);
         for bank in &mut self.banks {
             for (i, primary) in &mut bank.primaries {
                 let phi = wrap(self.theta - self.mech.fire_angle(*i), CYCLE);
@@ -418,16 +481,24 @@ impl Engine {
                 primary.step(None, Some(&mut bank.collector), dt);
             }
             gas::afterburn(&mut bank.collector, self.combustion.q_per_kg(), dt);
+            // Turbine + wastegate between collector and pipe (ADR-0011); the
+            // pipe then draws from the turbine outlet instead of the
+            // collector — the pulse-energy extraction IS the muffled note.
+            if let Some(t) = &mut bank.turbo {
+                t.step_exhaust(&mut bank.collector, boost_gauge, dt);
+            }
+            let pipe_src: &mut Volume = match &mut bank.turbo {
+                Some(t) => &mut t.outlet,
+                None => &mut bank.collector,
+            };
             match &mut bank.muffler {
                 Some((chamber, tailpipe)) => {
-                    bank.pipe.step(Some(&mut bank.collector), Some(chamber), dt);
+                    bank.pipe.step(Some(pipe_src), Some(chamber), dt);
                     gas::afterburn(chamber, self.combustion.q_per_kg(), dt);
                     tail_flow += tailpipe.step(Some(chamber), Some(&mut self.ambient), dt);
                 }
                 None => {
-                    tail_flow +=
-                        bank.pipe
-                            .step(Some(&mut bank.collector), Some(&mut self.ambient), dt);
+                    tail_flow += bank.pipe.step(Some(pipe_src), Some(&mut self.ambient), dt);
                 }
             }
         }
@@ -451,8 +522,17 @@ impl Engine {
                 ch.add_heat(-CHAMBER_COOL_RATE * ch.mass * gas::CV * (t - WALL_TEMP) * dt);
             }
         }
+        // Intercooler: the charge cools toward ambient at the configured
+        // effectiveness, then applies with the other plena.
+        if let Some(charge) = &mut self.charge {
+            let t = charge.temperature();
+            charge.add_heat(-self.charge_cool_rate * charge.mass * gas::CV * (t - T_ATM) * dt);
+            charge.apply();
+        }
         let plena = std::iter::once(&mut self.plenum).chain(self.banks.iter_mut().flat_map(|b| {
-            std::iter::once(&mut b.collector).chain(b.muffler.as_mut().map(|(v, _)| v))
+            std::iter::once(&mut b.collector)
+                .chain(b.muffler.as_mut().map(|(v, _)| v))
+                .chain(b.turbo.as_mut().map(|t| &mut t.outlet))
         }));
         for plenum in plena {
             let t = plenum.temperature();
@@ -484,15 +564,22 @@ impl Engine {
         (t_gas - t_friction + t_starter, tail_flow)
     }
 
-    /// The default audio source: summed collector gauge pressure across
-    /// banks, pre-muffler — where the harmonic ladder still exists for the
-    /// exhaust IR to shape (the muffler survives physically as backpressure
-    /// and reflections into the collector). This is Ange's tap point; the
-    /// muffled-timbre job belongs to the IR choice (ADR-0010).
+    /// The default audio source: each bank's audio node, summed — the
+    /// collector for NA banks (Ange's tap point, pre-muffler, where the
+    /// harmonic ladder still exists for the exhaust IR to shape; ADR-0010),
+    /// the turbine outlet for turbo banks (the turbine's pulse-energy
+    /// extraction IS the muffled turbo note, and a mic upstream of it
+    /// cannot hear that; ADR-0012).
     pub fn audio_signal(&self) -> f64 {
         self.banks
             .iter()
-            .map(|b| (b.collector.pressure() - P_ATM) * MIC_P_SCALE)
+            .map(|b| {
+                let node = match &b.turbo {
+                    Some(t) => t.outlet.pressure(),
+                    None => b.collector.pressure(),
+                };
+                (node - P_ATM) * MIC_P_SCALE
+            })
             .sum()
     }
 
@@ -602,6 +689,31 @@ impl Engine {
             ignition: self.inputs.ignition,
             starter: self.inputs.starter,
             rev_limit_rpm: self.rev_limit_rpm,
+            turbo: self.turbo_state(),
         }
+    }
+
+    /// Aggregated turbo telemetry; `None` for NA engines.
+    pub fn turbo_state(&self) -> Option<TurboState> {
+        let charge = self.charge.as_ref()?;
+        let mut s = TurboState {
+            boost_kpa: (charge.pressure() - P_ATM) / 1000.0,
+            recirc: true,
+            ..Default::default()
+        };
+        for b in &self.banks {
+            if let Some(t) = &b.turbo {
+                s.shaft_rpm = s.shaft_rpm.max(t.shaft_rpm());
+                s.shaft_rpm_max = s.shaft_rpm_max.max(t.rpm_max());
+                s.boost_target_kpa = s.boost_target_kpa.max(t.boost_target_kpa());
+                s.load = s.load.max(t.load());
+                s.vent_kgs += t.vent_flow;
+                s.surge_kgs += (-t.compressor_flow).max(0.0);
+                s.outlet_t = s.outlet_t.max(t.outlet.temperature());
+                s.wastegate = s.wastegate.max(t.wg_open());
+                s.recirc &= t.bov_is_recirc();
+            }
+        }
+        Some(s)
     }
 }
