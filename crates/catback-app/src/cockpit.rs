@@ -138,8 +138,9 @@ pub fn draw(
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let scope_w = (ui.available_width() - 300.0).max(300.0);
+                let scope_w = (ui.available_width() - 566.0).max(300.0);
                 scope(ui, &snap.scope, scope_w);
+                combustion_panel(ui, snap);
                 audio_panel(ui, controls, &snap.mic_label);
             });
         });
@@ -402,6 +403,105 @@ fn pressure_tint(c: Color32, p_pa: f32) -> Color32 {
 
 /// Ange-style audio post cluster: five drag-to-adjust knobs, plus the
 /// virtual-mic readout ([M] cycles taps through the gas network).
+/// Combustion instruments: chamber-0 pressure vs cycle angle, PV loop,
+/// angle-resolved torque, and the fuel/AFR cluster.
+fn combustion_panel(ui: &mut Ui, snap: &UiSnapshot) {
+    let tr = &snap.trace;
+    ui.vertical(|ui| {
+        ui.set_width(250.0);
+        ui.label(mono("COMBUSTION", 11.0, DIM));
+        if tr.p.len() > 1 && tr.p.len() == tr.v.len() {
+            trace_plot(ui, &tr.p, "P(θ)", CYAN);
+            pv_plot(ui, &tr.p, &tr.v);
+            trace_plot(ui, &tr.torque, "τ(θ)", ACCENT);
+        }
+        ui.label(mono(
+            &format!("AFR {:>4.1}   φ {:>4.2}", snap.gauges.afr, snap.gauges.phi),
+            11.0,
+            TEXT,
+        ));
+        ui.label(mono(
+            &format!(
+                "FUEL {:>5.2} g/s  Σ {:>6.1} g",
+                snap.gauges.fuel_gs, snap.gauges.fuel_total_g
+            ),
+            11.0,
+            TEXT,
+        ));
+    });
+}
+
+/// One cycle-angle trace, min–max normalized, with a zero line when bipolar.
+fn trace_plot(ui: &mut Ui, data: &[f32], label: &str, color: Color32) {
+    let (resp, painter) = ui.allocate_painter(vec2(250.0, 46.0), Sense::hover());
+    let r = resp.rect;
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for &d in data {
+        lo = lo.min(d);
+        hi = hi.max(d);
+    }
+    let span = (hi - lo).max(1e-6);
+    painter.rect_filled(r, 2.0, PANEL);
+    if lo < 0.0 && hi > 0.0 {
+        let y0 = r.bottom() - r.height() * (0.0 - lo) / span;
+        painter.line_segment(
+            [pos2(r.left(), y0), pos2(r.right(), y0)],
+            Stroke::new(1.0, DIM),
+        );
+    }
+    let pts: Vec<Pos2> = data
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| {
+            pos2(
+                r.left() + r.width() * i as f32 / (data.len() - 1) as f32,
+                r.bottom() - r.height() * (d - lo) / span,
+            )
+        })
+        .collect();
+    painter.add(Shape::line(pts, Stroke::new(1.0, color)));
+    painter.text(
+        r.left_top() + vec2(4.0, 2.0),
+        Align2::LEFT_TOP,
+        label,
+        FontId::monospace(9.0),
+        DIM,
+    );
+}
+
+/// Indicator diagram: chamber pressure against volume as a closed loop.
+fn pv_plot(ui: &mut Ui, p: &[f32], v: &[f32]) {
+    let (resp, painter) = ui.allocate_painter(vec2(250.0, 70.0), Sense::hover());
+    let r = resp.rect;
+    let range = |d: &[f32]| {
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for &x in d {
+            lo = lo.min(x);
+            hi = hi.max(x);
+        }
+        (lo, (hi - lo).max(1e-9))
+    };
+    let (plo, pspan) = range(p);
+    let (vlo, vspan) = range(v);
+    painter.rect_filled(r, 2.0, PANEL);
+    let pts: Vec<Pos2> = (0..p.len())
+        .map(|i| {
+            pos2(
+                r.left() + r.width() * (v[i] - vlo) / vspan,
+                r.bottom() - r.height() * (p[i] - plo) / pspan,
+            )
+        })
+        .collect();
+    painter.add(Shape::closed_line(pts, Stroke::new(1.0, CYAN)));
+    painter.text(
+        r.left_top() + vec2(4.0, 2.0),
+        Align2::LEFT_TOP,
+        "PV",
+        FontId::monospace(9.0),
+        DIM,
+    );
+}
+
 fn audio_panel(ui: &mut Ui, controls: &mut Controls, mic_label: &str) {
     ui.vertical(|ui| {
         ui.label(mono("AUDIO", 12.0, DIM));
@@ -492,20 +592,6 @@ fn side_panel(ui: &mut Ui, snap: &UiSnapshot, controls: &mut Controls) {
             led(ui, snap.gauges.starter, "STARTER");
             ui.add_space(10.0);
             bar(ui, "THROTTLE", snap.gauges.throttle as f32, CYAN);
-            // Fuel/AFR readout (stopgap until the combustion panel lands).
-            ui.label(mono(
-                &format!("AFR {:>4.1}  φ {:>4.2}", snap.gauges.afr, snap.gauges.phi),
-                12.0,
-                DIM,
-            ));
-            ui.label(mono(
-                &format!(
-                    "FUEL {:>5.2} g/s  Σ {:>6.1} g",
-                    snap.gauges.fuel_gs, snap.gauges.fuel_total_g
-                ),
-                12.0,
-                DIM,
-            ));
             match &snap.drive {
                 Some(d) => {
                     bar(ui, "CLUTCH", d.clutch as f32, ACCENT);

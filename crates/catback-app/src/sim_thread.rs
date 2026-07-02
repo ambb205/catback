@@ -7,8 +7,8 @@ use crate::driver::{AssistToggles, Driver};
 use catback_audio::{AudioParams, ExhaustChain, Resampler};
 use catback_sim::powertrain::Rig;
 use catback_sim::{
-    Car, CarConfig, DriveView, Engine, EngineConfig, Gauges, GearRequest, Powertrain, ViewState,
-    DT, SIM_RATE,
+    Car, CarConfig, CycleTrace, DriveView, Engine, EngineConfig, Gauges, GearRequest, Powertrain,
+    ViewState, DT, SIM_RATE,
 };
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
@@ -58,6 +58,8 @@ pub struct UiSnapshot {
     /// Compute time / simulated time; must stay below 1.0 for real-time audio.
     pub rt_factor: f32,
     pub scope: Vec<f32>,
+    /// Cycle-angle traces for the combustion panel (P, V, torque).
+    pub trace: CycleTrace,
     pub status: String,
 }
 
@@ -215,6 +217,7 @@ pub fn spawn(
                         snap.can_toggle_rig = pt.car().is_some() || parked_car.is_some();
                         snap.mic_label = mic_taps[mic_idx].1.clone();
                         snap.rt_factor = rt_ema;
+                        snap.trace = pt.engine.cycle_trace();
                         snap.status = status.clone();
                         snap.scope.clear();
                         snap.scope.extend(scope.iter().copied());
