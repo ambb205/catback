@@ -83,6 +83,8 @@ pub enum MicTap {
     /// Summed tailpipe exit mass flow (the pre-ADR-0010 far-field source).
     TailFlow,
     Plenum,
+    /// Charge Volume (between compressor and throttle) — Boost lives here.
+    Charge,
     /// Intake runner of cylinder 1, valve (closed) end — the quarter-wave antinode.
     Runner,
     /// Inside chamber 1. Compression dominates; scaled far down.
@@ -90,6 +92,8 @@ pub enum MicTap {
     /// The bank's first primary, valve end.
     Primary(usize),
     Collector(usize),
+    /// Turbine outlet of a bank: the turbo bank's audio node (ADR-0012).
+    TurbineOut(usize),
     /// Main exhaust pipe at a percentage of its length.
     Pipe(usize, u8),
     /// Muffler expansion chamber.
@@ -593,6 +597,10 @@ impl Engine {
             (MicTap::Runner, "INTAKE RUNNER @ VALVE".into()),
             (MicTap::Chamber, "CHAMBER 1".into()),
         ];
+        if self.charge.is_some() {
+            // Gas-path order: after the plenum's feed side.
+            v.insert(3, (MicTap::Charge, "CHARGE VOLUME (BOOST)".into()));
+        }
         let many = self.banks.len() > 1;
         for (bi, bank) in self.banks.iter().enumerate() {
             let b = |s: String| {
@@ -604,6 +612,9 @@ impl Engine {
             };
             v.push((MicTap::Primary(bi), b("EXH PRIMARY @ VALVE".into())));
             v.push((MicTap::Collector(bi), b("COLLECTOR".into())));
+            if bank.turbo.is_some() {
+                v.push((MicTap::TurbineOut(bi), b("TURBINE OUT".into())));
+            }
             for pct in [25u8, 50, 75] {
                 v.push((MicTap::Pipe(bi, pct), b(format!("PIPE @ {pct}%"))));
             }
@@ -624,6 +635,7 @@ impl Engine {
             MicTap::HeaderSum => self.audio_signal(),
             MicTap::TailFlow => tail_flow,
             MicTap::Plenum => p(self.plenum.pressure()),
+            MicTap::Charge => self.charge.as_ref().map_or(0.0, |c| p(c.pressure())),
             MicTap::Runner => p(self.runners[0].pressure_at(1.0)),
             MicTap::Chamber => (self.chambers[0].pressure() - P_ATM) * MIC_CHAMBER_SCALE,
             MicTap::Primary(b) => self
@@ -635,6 +647,11 @@ impl Engine {
                 .banks
                 .get(b)
                 .map_or(0.0, |bk| p(bk.collector.pressure())),
+            MicTap::TurbineOut(b) => self
+                .banks
+                .get(b)
+                .and_then(|bk| bk.turbo.as_ref())
+                .map_or(0.0, |t| p(t.outlet.pressure())),
             MicTap::Pipe(b, pct) => self
                 .banks
                 .get(b)
