@@ -587,6 +587,83 @@ mod tests {
     }
 
     #[test]
+    fn adiabatic_compression_work_matches_energy() {
+        // Compress a sealed volume to half size in many small steps, doing
+        // piston work bookkeeping exactly as Engine::set_crank does.
+        let mut v = Volume::new(1e-3, P_ATM, T_ATM);
+        let (mut work, e0) = (0.0, v.energy);
+        let steps = 20_000;
+        for i in 0..steps {
+            let g_new = 1e-3 * (1.0 - 0.5 * (i + 1) as f64 / steps as f64);
+            let p = v.pressure();
+            let dv = g_new - v.geom;
+            v.energy -= p * dv;
+            work -= p * dv;
+            v.geom = g_new;
+        }
+        // Bookkeeping identity is exact by construction:
+        assert!((v.energy - e0 - work).abs() < 1e-9);
+        // And the end state matches the analytic adiabat p·V^γ = const:
+        let p_expect = P_ATM * (1e-3 / v.geom).powf(GAMMA);
+        assert!(
+            (v.pressure() - p_expect).abs() / p_expect < 1e-3,
+            "adiabat: {} vs {}",
+            v.pressure(),
+            p_expect
+        );
+    }
+
+    #[test]
+    fn ideal_gas_identity_holds() {
+        for &(p, t) in &[(P_ATM, T_ATM), (3.0 * P_ATM, 900.0), (0.4 * P_ATM, 320.0)] {
+            let v = Volume::new(2e-3, p, t);
+            assert!(
+                (v.pressure() * v.geom - v.mass * R_AIR * v.temperature()).abs() / (p * 2e-3)
+                    < 1e-12
+            );
+            assert!((v.pressure() - p).abs() / p < 1e-12);
+            assert!((v.temperature() - t).abs() / t < 1e-12);
+        }
+    }
+
+    #[test]
+    fn exchange_run_to_equalization_conserves_everything() {
+        let mut a = Volume::new(5e-4, 4.0 * P_ATM, 1200.0);
+        a.fuel = 0.05 * a.mass;
+        a.o2 = 0.15 * a.mass;
+        let mut b = Volume::new(2e-3, P_ATM, T_ATM);
+        let (m0, e0) = (a.mass + b.mass, a.energy + b.energy);
+        let (f0, o0) = (a.fuel + b.fuel, a.o2 + b.o2);
+        for _ in 0..200_000 {
+            exchange(&mut a, &mut b, 5e-5, 0.7, 1.0 / 48_000.0);
+            a.apply();
+            b.apply();
+        }
+        assert!((a.mass + b.mass - m0).abs() / m0 < 1e-12);
+        assert!((a.energy + b.energy - e0).abs() / e0 < 1e-9);
+        assert!((a.fuel + b.fuel - f0).abs() < 1e-12);
+        assert!((a.o2 + b.o2 - o0).abs() < 1e-12);
+        assert!((a.pressure() - b.pressure()).abs() < 500.0, "fully equalized");
+    }
+
+    #[test]
+    fn react_conserves_mass_and_element_ratio() {
+        let ofr = ofr_stoich(14.7);
+        let mut v = Volume::new(1e-3, 5.0 * P_ATM, 800.0);
+        v.fuel = 0.04 * v.mass;
+        v.o2 = 0.2 * v.mass;
+        let (m0, f0, o0) = (v.mass, v.fuel, v.o2);
+        let burned = v.react(0.5 * f0, ofr, 44e6);
+        v.apply();
+        assert!((v.mass - m0).abs() < 1e-15, "react moves no mass");
+        assert!((f0 - v.fuel - burned).abs() < 1e-15);
+        assert!(
+            (o0 - v.o2 - burned * ofr).abs() < 1e-15,
+            "O2 consumed at stoich ratio"
+        );
+    }
+
+    #[test]
     fn exchange_conserves_mass_and_energy() {
         let mut a = Volume::new(1e-3, 2.0 * P_ATM, 800.0);
         let mut b = Volume::new(1e-3, P_ATM, T_ATM);
