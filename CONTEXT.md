@@ -74,6 +74,29 @@ _Avoid_: dump valve
 **Surge**:
 Flow reversal through the Compressor when charge pressure exceeds what it can sustain at current shaft speed. The resulting limit-cycle oscillation is turbo flutter (chu-chu-chu).
 
+**Power Source**:
+The torque-producing unit a Rig loads — an Engine or a Motor. Exactly one per session; the Powertrain solver drives either through the same seam (ADR-0014).
+_Avoid_: power unit, prime mover
+
+**Motor**:
+The electric Power Source: a torque envelope (constant torque to base speed, constant power beyond) commanded by the accelerator through a brief inverter lag. No gas network; its sound is the EV Voice.
+_Avoid_: engine (for electric machines), e-machine
+
+**Battery**:
+A Motor's energy store, modeled as discharge/regen power caps plus a state of charge that integrates energy. Not a range or thermal model; at 100% it clamps Regen.
+
+**Regen**:
+Braking by running the Motor as a generator — charges the Battery within its own torque/power caps and tapers to zero near rest so the car settles.
+_Avoid_: engine braking (that's the ICE analogue)
+
+**One-Pedal**:
+The accelerator mapping for a Motor: released pedal commands full Regen, a low-travel zero point crosses to drive torque, full travel commands full drive. The brake pedal adds friction brakes only.
+_Avoid_: creep mode
+
+**EV Voice**:
+The synthesized sound of a Motor — gear-mesh, magnetic, and inverter partials whose every frequency and gain is keyed to simulated speed and torque (ADR-0015). Replaces the tailpipe as the audio source when a Motor is loaded.
+_Avoid_: fake engine noise, sample playback
+
 **Dyno Brake**:
 The adjustable crank load that lets the engine hold steady-state RPM under throttle.
 _Avoid_: dynamometer (we model the load, not a measurement device)
