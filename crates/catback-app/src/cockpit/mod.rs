@@ -146,8 +146,8 @@ pub fn draw(
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let scope_w = (ui.available_width() - 566.0).max(300.0);
-                plots::scope(ui, &snap.scope, scope_w);
-                plots::combustion_panel(ui, snap);
+                plots::scope(ui, &snap.scope, scope_w, 150.0);
+                plots::combustion_panel(ui, snap, 250.0);
                 panels::audio_panel(ui, controls, &snap.mic_label);
             });
         });
