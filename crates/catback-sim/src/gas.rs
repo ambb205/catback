@@ -64,6 +64,27 @@ impl Volume {
         self.de += kg * q_per_kg;
     }
 
+    /// Queue removal of up to `dm` kg (capped at a quarter of current mass —
+    /// the same stability guard as `transfer`). Returns (actual kg, enthalpy
+    /// J/kg, fresh fraction) so a machine can deposit it elsewhere with work
+    /// added or extracted en route (compressor, turbine).
+    pub fn withdraw(&mut self, dm: f64) -> (f64, f64, f64) {
+        let dm = dm.clamp(0.0, 0.25 * self.mass);
+        let h = CP * self.temperature();
+        let fresh = (self.fresh / self.mass).clamp(0.0, 1.0);
+        self.dm -= dm;
+        self.de -= dm * h;
+        self.dfresh -= dm * fresh;
+        (dm, h, fresh)
+    }
+
+    /// Queue arrival of `dm` kg carrying `h_per_kg` enthalpy.
+    pub fn deposit(&mut self, dm: f64, h_per_kg: f64, fresh_frac: f64) {
+        self.dm += dm;
+        self.de += dm * h_per_kg;
+        self.dfresh += dm * fresh_frac.clamp(0.0, 1.0);
+    }
+
     /// Apply accumulated flow/heat deltas, with floors that keep the state physical
     /// even if a step overdraws (explicit integration safety net).
     pub fn apply(&mut self) {
@@ -370,6 +391,44 @@ fn transfer(from: &mut Volume, to: &mut Volume, dm: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn withdraw_deposit_round_trip_conserves() {
+        let mut a = Volume::new(1e-3, 2.0 * P_ATM, 600.0);
+        let mut b = Volume::new_ambient(1e-3);
+        let (m0, e0) = (a.mass + b.mass, a.energy + b.energy);
+        let (dm, h, fresh) = a.withdraw(1e-4);
+        b.deposit(dm, h, fresh);
+        a.apply();
+        b.apply();
+        assert!((a.mass + b.mass - m0).abs() < 1e-15);
+        assert!((a.energy + b.energy - e0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn deposit_with_extra_enthalpy_adds_energy() {
+        // A compressor deposits hotter gas than it withdrew: the difference
+        // is shaft work appearing as gas energy.
+        let mut a = Volume::new_ambient(1e-3);
+        let mut b = Volume::new_ambient(1e-3);
+        let e0 = a.energy + b.energy;
+        let (dm, h, fresh) = a.withdraw(1e-5);
+        let work_per_kg = 50_000.0;
+        b.deposit(dm, h + work_per_kg, fresh);
+        a.apply();
+        b.apply();
+        assert!((a.energy + b.energy - e0 - dm * work_per_kg).abs() < 1e-9);
+    }
+
+    #[test]
+    fn withdraw_respects_stability_cap() {
+        let mut a = Volume::new_ambient(1e-6);
+        let (dm, _, _) = a.withdraw(1.0);
+        assert!(
+            dm <= 0.25 * a.mass + 1e-18,
+            "capped at a quarter of the source"
+        );
+    }
 
     #[test]
     fn no_flow_at_equal_pressure() {
