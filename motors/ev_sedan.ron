@@ -1,0 +1,23 @@
+// EV Sedan drive unit — Model-3-CLASS archetype, deliberately badge-free
+// (post-S54 doctrine). Voice tooth counts multiply out to 9.0, matching
+// the car's reduction: mesh 1 sings at rotor × 21 (3.5 kHz at 10 krpm).
+MotorConfig(
+    name: "EV Sedan Drive Unit",
+    torque_max_nm: 420.0,
+    power_max_kw: 200.0,
+    rpm_max: 14000.0,
+    rotor_inertia_kgm2: 0.05,
+    command_lag_s: 0.008,
+    regen: ( torque_max_nm: 200.0, power_max_kw: 75.0 ),
+    one_pedal: ( zero_point: 0.18 ),
+    battery: ( capacity_kwh: 60.0, discharge_kw: 250.0, regen_kw: 75.0 ),
+    voice: (
+        gear_stages: [ ( teeth_in: 21, teeth_out: 63 ), ( teeth_in: 27, teeth_out: 81 ) ],
+        pole_pairs: 3,
+        carrier_hz: 10000.0,
+        gear_level: 1.0,
+        magnetic_level: 0.6,
+        inverter_level: 0.4,
+    ),
+    audio: ( impulse_response: None, convolution: 0.4, volume: 1.0 ),
+)
