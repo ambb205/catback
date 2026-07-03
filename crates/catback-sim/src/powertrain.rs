@@ -95,6 +95,9 @@ pub struct Driveline {
 
 impl Driveline {
     pub fn from_config(cfg: &CarConfig) -> Result<Self, String> {
+        if cfg.motor.is_some() {
+            return Self::locked_single(cfg);
+        }
         if cfg.gearbox.ratios.is_empty() {
             return Err("gearbox needs at least one ratio".into());
         }
@@ -130,6 +133,46 @@ impl Driveline {
             omega_shaft: 0.0,
             twist: 0.0,
             locked: false,
+            pending: None,
+            slipping_vis: false,
+        })
+    }
+
+    /// EV driveline: one fixed reduction, clutch permanently locked
+    /// (ADR-0014). Compliance (ADR-0008) still applies — the launch
+    /// shudder is real.
+    fn locked_single(cfg: &CarConfig) -> Result<Self, String> {
+        if cfg.gearbox.ratios.len() != 1 {
+            return Err(format!(
+                "{}: motor cars need exactly one gearbox ratio (got {})",
+                cfg.name,
+                cfg.gearbox.ratios.len()
+            ));
+        }
+        for (what, v) in [
+            ("gear ratio", cfg.gearbox.ratios[0]),
+            ("final_drive", cfg.gearbox.final_drive),
+            ("input_inertia_kgm2", cfg.gearbox.input_inertia_kgm2),
+            ("driveline stiffness", cfg.driveline.stiffness_nm_per_rad),
+        ] {
+            if v <= 0.0 {
+                return Err(format!("{}: {what} must be positive", cfg.name));
+            }
+        }
+        Ok(Self {
+            ratios: cfg.gearbox.ratios.clone(),
+            final_drive: cfg.gearbox.final_drive,
+            input_inertia: cfg.gearbox.input_inertia_kgm2,
+            // Locked forever: capacity no real torque reaches, pedal at 1.
+            clutch_capacity: 1e9,
+            engage_gate: 0.25,
+            k_drive: cfg.driveline.stiffness_nm_per_rad,
+            c_drive: cfg.driveline.damping_nms_per_rad,
+            clutch: 1.0,
+            gear: Some(0),
+            omega_shaft: 0.0,
+            twist: 0.0,
+            locked: true,
             pending: None,
             slipping_vis: false,
         })
@@ -302,6 +345,8 @@ pub struct Car {
     crr: f64,
     brake_force: f64,
     driveline: Driveline,
+    /// Motor car: single locked reduction, gear/clutch inputs inert.
+    fixed_gear: bool,
     pub inputs: DriveInputs,
     /// Road speed, m/s.
     v: f64,
@@ -323,6 +368,7 @@ impl Car {
             crr: cfg.rolling_coeff,
             brake_force: cfg.brake_force_n,
             driveline: Driveline::from_config(cfg)?,
+            fixed_gear: cfg.motor.is_some(),
             inputs: DriveInputs::default(),
             v: 0.0,
             distance: 0.0,
@@ -338,6 +384,9 @@ impl Car {
     }
 
     pub fn request_gear(&mut self, req: GearRequest) {
+        if self.fixed_gear {
+            return; // an EV has no shifter (ADR-0014)
+        }
         self.driveline.request_gear(req);
     }
 
@@ -346,6 +395,11 @@ impl Car {
         self.v = 0.0;
         self.distance = 0.0;
         self.driveline.reset();
+        if self.fixed_gear {
+            self.driveline.clutch = 1.0;
+            self.driveline.gear = Some(0);
+            self.driveline.locked = true;
+        }
     }
 
     pub fn view(&self) -> DriveView {
@@ -362,7 +416,9 @@ impl Car {
 
     fn step(&mut self, source: &mut PowerSource, dt: f64) -> f64 {
         self.inputs.brake = self.inputs.brake.clamp(0.0, 1.0);
-        self.driveline.clutch = self.inputs.clutch.clamp(0.0, 1.0);
+        if !self.fixed_gear {
+            self.driveline.clutch = self.inputs.clutch.clamp(0.0, 1.0);
+        }
         let out = self.driveline.step(source, self.v / self.wheel_r, dt);
         self.inputs.clutch = self.driveline.clutch;
 
