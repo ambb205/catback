@@ -160,7 +160,14 @@ impl App {
         let loaded = load_config(&path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
         let (pt, engine_cfg, status) = match loaded {
             LoadedConfig::Car(car_cfg, car_path) => {
-                let engine_path = resolve_engine_path(&car_path, &car_cfg.engine);
+                let engine_ref = match car_cfg.power_ref() {
+                    Ok(catback_sim::config::PowerRef::Engine(e)) => e.to_string(),
+                    Ok(catback_sim::config::PowerRef::Motor(_)) => {
+                        return Err(anyhow!("motor cars: Task 7"))
+                    }
+                    Err(e) => return Err(anyhow!(e)),
+                };
+                let engine_path = resolve_engine_path(&car_path, &engine_ref);
                 let cfg = EngineConfig::load(&engine_path)
                     .map_err(|e| anyhow!("{}: {e}", engine_path.display()))?;
                 let engine = Engine::from_config(&cfg).map_err(|e| anyhow!(e))?;
@@ -213,7 +220,20 @@ impl App {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 match load_config(&path) {
                     Ok(LoadedConfig::Car(car_cfg, car_path)) => {
-                        let engine_path = resolve_engine_path(&car_path, &car_cfg.engine);
+                        let engine_ref = match car_cfg.power_ref() {
+                            Ok(catback_sim::config::PowerRef::Engine(e)) => e.to_string(),
+                            Ok(catback_sim::config::PowerRef::Motor(_)) => {
+                                self.status = "motor cars: Task 7".into();
+                                self.pending_reload = None;
+                                return;
+                            }
+                            Err(e) => {
+                                self.status = format!("RELOAD ERROR: {e}");
+                                self.pending_reload = None;
+                                return;
+                            }
+                        };
+                        let engine_path = resolve_engine_path(&car_path, &engine_ref);
                         match EngineConfig::load(&engine_path) {
                             Ok(cfg) => {
                                 let (chain, chain_note) = build_chain(&cfg, &engine_path);

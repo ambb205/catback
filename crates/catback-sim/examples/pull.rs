@@ -34,10 +34,15 @@ fn main() {
         .and_then(|p| p.parent())
         .unwrap_or(Path::new("."))
         .to_path_buf();
-    let engine_path = if Path::new(&car_cfg.engine).is_file() {
-        PathBuf::from(&car_cfg.engine)
+    let engine_ref = match car_cfg.power_ref() {
+        Ok(catback_sim::config::PowerRef::Engine(e)) => e.to_string(),
+        Ok(catback_sim::config::PowerRef::Motor(_)) => panic!("motor cars: Task 6/7"),
+        Err(e) => panic!("{e}"),
+    };
+    let engine_path = if Path::new(&engine_ref).is_file() {
+        PathBuf::from(&engine_ref)
     } else {
-        root.join(&car_cfg.engine)
+        root.join(&engine_ref)
     };
     let eng_cfg = EngineConfig::load(&engine_path)
         .unwrap_or_else(|e| panic!("{}: {e}", engine_path.display()));

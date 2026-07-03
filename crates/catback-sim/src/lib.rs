@@ -7,7 +7,7 @@ pub mod powertrain;
 pub mod turbo;
 pub mod valvetrain;
 
-pub use config::{CarConfig, EngineConfig};
+pub use config::{CarConfig, EngineConfig, MotorConfig};
 pub use engine::{
     BankView, CycleTrace, Engine, Gauges, Inputs, MicTap, TurboBankView, TurboState, ViewState,
 };

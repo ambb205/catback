@@ -102,10 +102,14 @@ impl Driveline {
                 return Err(format!("gear {} ratio must be positive", i + 1));
             }
         }
+        let clutch = cfg
+            .clutch
+            .as_ref()
+            .ok_or_else(|| format!("{}: engine car needs a clutch section", cfg.name))?;
         for (what, v) in [
             ("final_drive", cfg.gearbox.final_drive),
             ("input_inertia_kgm2", cfg.gearbox.input_inertia_kgm2),
-            ("clutch capacity_nm", cfg.clutch.capacity_nm),
+            ("clutch capacity_nm", clutch.capacity_nm),
             ("driveline stiffness", cfg.driveline.stiffness_nm_per_rad),
         ] {
             if v <= 0.0 {
@@ -116,8 +120,8 @@ impl Driveline {
             ratios: cfg.gearbox.ratios.clone(),
             final_drive: cfg.gearbox.final_drive,
             input_inertia: cfg.gearbox.input_inertia_kgm2,
-            clutch_capacity: cfg.clutch.capacity_nm,
-            engage_gate: cfg.clutch.engage_gate,
+            clutch_capacity: clutch.capacity_nm,
+            engage_gate: clutch.engage_gate,
             k_drive: cfg.driveline.stiffness_nm_per_rad,
             c_drive: cfg.driveline.damping_nms_per_rad,
             clutch: 0.0,

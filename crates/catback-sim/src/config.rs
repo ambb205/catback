@@ -1,5 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+/// RON parsing with implicit Some, so config authors write
+/// `engine: "path"`, never `engine: Some("path")`. Explicit `Some`/`None`
+/// still parse (the extension is a superset of the default grammar).
+fn from_ron<T: serde::de::DeserializeOwned>(s: &str) -> Result<T, String> {
+    ron::Options::default()
+        .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+        .from_str(s)
+        .map_err(|e| e.to_string())
+}
+
 /// Declarative description of one engine. See `engines/*.ron`.
 ///
 /// Angle convention: all cycle angles are crank degrees in `[0, 720)` where
@@ -285,14 +295,194 @@ impl EngineConfig {
     }
 }
 
-/// Declarative description of one car — the vehicle an engine mounts in.
-/// Cars and engines compose by reference, never by embedding (ADR-0009):
-/// `engine` is a path to an Engine Config, workspace-root-relative (falling
-/// back to resolution beside the car file's parent, like IR paths).
+/// Declarative description of one electric motor. See `motors/*.ron`.
+/// The Motor is a Power Source (ADR-0014); its sound is the EV Voice
+/// (ADR-0015) — every voice parameter here is audible.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MotorConfig {
+    pub name: String,
+    pub torque_max_nm: f64,
+    pub power_max_kw: f64,
+    pub rpm_max: f64,
+    pub rotor_inertia_kgm2: f64,
+    /// First-order lag on the torque command (inverter current loop), s.
+    #[serde(default = "default_command_lag")]
+    pub command_lag_s: f64,
+    pub regen: RegenConfig,
+    #[serde(default)]
+    pub one_pedal: OnePedalConfig,
+    pub battery: BatteryConfig,
+    pub voice: MotorVoiceConfig,
+    /// Presentation-chain settings (consumed by the app, not the sim).
+    #[serde(default)]
+    pub audio: MotorAudioConfig,
+}
+
+fn default_command_lag() -> f64 {
+    0.008
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegenConfig {
+    pub torque_max_nm: f64,
+    pub power_max_kw: f64,
+}
+
+/// Accelerator travel below `zero_point` commands Regen, above it drive.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OnePedalConfig {
+    pub zero_point: f64,
+}
+
+impl Default for OnePedalConfig {
+    fn default() -> Self {
+        Self { zero_point: 0.18 }
+    }
+}
+
+/// Power caps + state of charge. Not a range or thermal model.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatteryConfig {
+    pub capacity_kwh: f64,
+    pub discharge_kw: f64,
+    pub regen_kw: f64,
+}
+
+/// EV Voice parameters (ADR-0015): every field moves the sound.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MotorVoiceConfig {
+    /// Reduction stages, motor side first. Mesh whine lives at
+    /// (shaft speed × teeth_in) per stage.
+    pub gear_stages: Vec<GearStageConfig>,
+    pub pole_pairs: u32,
+    /// Inverter switching carrier, Hz.
+    pub carrier_hz: f64,
+    #[serde(default = "default_level")]
+    pub gear_level: f64,
+    #[serde(default = "default_level")]
+    pub magnetic_level: f64,
+    #[serde(default = "default_level")]
+    pub inverter_level: f64,
+}
+
+fn default_level() -> f64 {
+    1.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GearStageConfig {
+    pub teeth_in: u32,
+    pub teeth_out: u32,
+}
+
+/// How the Motor is *heard* beyond the synth itself.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MotorAudioConfig {
+    /// Path to an impulse-response WAV, workspace-root-relative.
+    pub impulse_response: Option<String>,
+    pub convolution: f64,
+    pub volume: f64,
+}
+
+impl Default for MotorAudioConfig {
+    fn default() -> Self {
+        Self {
+            impulse_response: None,
+            convolution: 0.4,
+            volume: 1.0,
+        }
+    }
+}
+
+impl MotorConfig {
+    pub fn from_ron_str(s: &str) -> Result<Self, String> {
+        from_ron(s)
+    }
+
+    pub fn load(path: &std::path::Path) -> Result<Self, String> {
+        let s = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        Self::from_ron_str(&s)
+    }
+
+    /// Rpm at which the power cap takes over from the torque cap.
+    pub fn base_rpm(&self) -> f64 {
+        let w = self.power_max_kw * 1000.0 / self.torque_max_nm; // rad/s
+        w * 60.0 / std::f64::consts::TAU
+    }
+
+    /// Overall reduction implied by the voice tooth counts; checked against
+    /// the car's gearbox at load (a whine that disagrees with road speed is
+    /// subtly, corrosively wrong).
+    pub fn reduction(&self) -> f64 {
+        self.voice
+            .gear_stages
+            .iter()
+            .map(|s| s.teeth_out as f64 / s.teeth_in as f64)
+            .product()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (what, v) in [
+            ("torque_max_nm", self.torque_max_nm),
+            ("power_max_kw", self.power_max_kw),
+            ("rpm_max", self.rpm_max),
+            ("rotor_inertia_kgm2", self.rotor_inertia_kgm2),
+            ("command_lag_s", self.command_lag_s),
+            ("regen torque_max_nm", self.regen.torque_max_nm),
+            ("regen power_max_kw", self.regen.power_max_kw),
+            ("battery capacity_kwh", self.battery.capacity_kwh),
+            ("battery discharge_kw", self.battery.discharge_kw),
+            ("battery regen_kw", self.battery.regen_kw),
+            ("voice carrier_hz", self.voice.carrier_hz),
+        ] {
+            if v <= 0.0 {
+                return Err(format!("{}: {what} must be positive", self.name));
+            }
+        }
+        if self.rpm_max <= self.base_rpm() {
+            return Err(format!(
+                "{}: rpm_max ({:.0}) must exceed base speed ({:.0} rpm = power/torque)",
+                self.name,
+                self.rpm_max,
+                self.base_rpm()
+            ));
+        }
+        if !(0.02..=0.5).contains(&self.one_pedal.zero_point) {
+            return Err(format!(
+                "{}: one_pedal zero_point must be in 0.02..0.5",
+                self.name
+            ));
+        }
+        if self.voice.pole_pairs == 0 {
+            return Err(format!("{}: voice pole_pairs must be ≥ 1", self.name));
+        }
+        if self.voice.gear_stages.is_empty() {
+            return Err(format!("{}: voice needs at least one gear stage", self.name));
+        }
+        for (i, s) in self.voice.gear_stages.iter().enumerate() {
+            if s.teeth_in == 0 || s.teeth_out == 0 {
+                return Err(format!("{}: gear stage {i} teeth must be ≥ 1", self.name));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Declarative description of one car — the vehicle a Power Source mounts
+/// in. Cars and their power compose by reference, never by embedding
+/// (ADR-0009): `engine`/`motor` is a path to a config, workspace-root-
+/// relative (falling back to resolution beside the car file's parent).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CarConfig {
     pub name: String,
-    pub engine: String,
+    /// Path to an Engine Config. Exactly one of `engine`/`motor` is set.
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// Path to a Motor Config (ADR-0014).
+    #[serde(default)]
+    pub motor: Option<String>,
     pub mass_kg: f64,
     pub wheel_radius_m: f64,
     /// Aerodynamic drag area Cd·A, m².
@@ -301,8 +491,30 @@ pub struct CarConfig {
     /// Total braking force at full pedal, N.
     pub brake_force_n: f64,
     pub gearbox: GearboxConfig,
-    pub clutch: ClutchConfig,
+    /// Required for engine cars; ignored for motor cars (driveline locked).
+    #[serde(default)]
+    pub clutch: Option<ClutchConfig>,
     pub driveline: DrivelineConfig,
+}
+
+/// Which Power Source a car mounts (ADR-0014).
+pub enum PowerRef<'a> {
+    Engine(&'a str),
+    Motor(&'a str),
+}
+
+impl CarConfig {
+    pub fn power_ref(&self) -> Result<PowerRef<'_>, String> {
+        match (self.engine.as_deref(), self.motor.as_deref()) {
+            (Some(e), None) => Ok(PowerRef::Engine(e)),
+            (None, Some(m)) => Ok(PowerRef::Motor(m)),
+            (Some(_), Some(_)) => Err(format!(
+                "{}: set exactly one of `engine` or `motor`, not both",
+                self.name
+            )),
+            (None, None) => Err(format!("{}: set `engine` or `motor`", self.name)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -335,7 +547,7 @@ pub struct DrivelineConfig {
 
 impl CarConfig {
     pub fn from_ron_str(s: &str) -> Result<Self, String> {
-        ron::from_str(s).map_err(|e| e.to_string())
+        from_ron(s)
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
