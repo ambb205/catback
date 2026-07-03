@@ -4,8 +4,10 @@
 //! the audio callback consumes; underruns play silence.
 
 mod convolver;
+mod scrub;
 
 pub use convolver::Convolver;
+pub use scrub::{ScrubLayer, ScrubParams};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
@@ -839,7 +841,10 @@ mod tests {
     fn ev_voice_is_exactly_silent_at_zero_keys() {
         let mut c = MotorChain::new(48_000, motor_params(), None);
         let y = drive_motor(&mut c, MotorKeys::default(), 4800);
-        assert!(y.iter().all(|&s| s == 0.0), "zero keys must be digital silence");
+        assert!(
+            y.iter().all(|&s| s == 0.0),
+            "zero keys must be digital silence"
+        );
     }
 
     #[test]
@@ -854,7 +859,10 @@ mod tests {
         let y = drive_motor(&mut c, keys, 9600);
         let on = goertzel(&y, 2100.0, 48_000.0);
         let off = goertzel(&y, 2700.0, 48_000.0); // no partial lives here
-        assert!(on > 10.0 * off, "mesh line at 2100 Hz: {on:.2e} vs {off:.2e}");
+        assert!(
+            on > 10.0 * off,
+            "mesh line at 2100 Hz: {on:.2e} vs {off:.2e}"
+        );
 
         // Regen (negative torque) sings the same line — |torque| keys the gain.
         let regen = MotorKeys {
