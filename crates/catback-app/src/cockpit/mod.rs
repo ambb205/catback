@@ -8,7 +8,7 @@ mod plots;
 
 use crate::driver::AssistToggles;
 use crate::sim_thread::UiSnapshot;
-use catback_audio::AudioParams;
+use catback_audio::{AudioParams, MotorLevels};
 use egui::{vec2, Color32, FontId, Ui, Vec2};
 
 pub(crate) const BG: Color32 = Color32::from_rgb(11, 11, 14);
@@ -30,6 +30,9 @@ pub struct Controls {
     pub dyno_rpm: f32,
     pub audio: AudioParams,
     pub audio_changed: bool,
+    /// EV Voice levels (motor chains); mirrors `audio` for engines.
+    pub motor_audio: MotorLevels,
+    pub motor_audio_changed: bool,
     pub assists: AssistToggles,
     pub assists_changed: bool,
 }
@@ -45,6 +48,14 @@ impl Default for Controls {
             dyno_rpm: 3000.0,
             audio: AudioParams::default(),
             audio_changed: false,
+            motor_audio: MotorLevels {
+                volume: 1.0,
+                convolution: 0.4,
+                gear: 1.0,
+                magnetic: 0.6,
+                inverter: 0.4,
+            },
+            motor_audio_changed: false,
             assists: AssistToggles::default(),
             assists_changed: false,
         }
@@ -79,7 +90,7 @@ pub fn draw(
     status: &str,
     torque_scale: f64,
     anim_theta: f64,
-    turbo_spin: f64,
+    aux_spin: f64,
 ) {
     let rev_limit = if snap.gauges.rev_limit_rpm > 0.0 {
         snap.gauges.rev_limit_rpm
@@ -117,7 +128,7 @@ pub fn draw(
                 });
                 ui.vertical(|ui| {
                     ui.set_width(center_w);
-                    hero(ui, vec2(center_w, main_h), snap, state, anim_theta, turbo_spin);
+                    hero(ui, vec2(center_w, main_h), snap, state, anim_theta, aux_spin);
                 });
                 ui.vertical(|ui| {
                     panels::controls_column(ui, snap, controls);
@@ -217,16 +228,16 @@ fn hero(
     snap: &UiSnapshot,
     state: &mut CockpitState,
     anim_theta: f64,
-    turbo_spin: f64,
+    aux_spin: f64,
 ) {
     if state.view3d
         && state
             .engine3d
-            .show(ui, size, &snap.view, anim_theta, turbo_spin)
+            .show(ui, size, &snap.view, anim_theta, aux_spin)
     {
         return;
     }
-    engine2d::engine_view(ui, size, snap, anim_theta, turbo_spin);
+    engine2d::engine_view(ui, size, snap, anim_theta, aux_spin);
     if state.view3d && state.engine3d.failed() {
         ui.label(mono("3D VIEW UNAVAILABLE — 2D FALLBACK", 10.0, WARN));
     }
