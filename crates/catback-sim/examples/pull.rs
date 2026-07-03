@@ -136,12 +136,12 @@ fn main() {
     let wall = std::time::Instant::now();
 
     while t < 30.0 {
-        let rpm = pt.engine.rpm();
+        let rpm = pt.engine().rpm();
         let gear = pt.car().unwrap().view().gear.unwrap_or(0);
         match phase {
             Phase::PreRev(ref mut left) => {
                 // Hold ~4500 rpm against the open clutch, then go.
-                pt.engine.inputs.throttle = if rpm < 4500.0 { 0.55 } else { 0.10 };
+                pt.engine_mut().inputs.throttle = if rpm < 4500.0 { 0.55 } else { 0.10 };
                 *left -= DT;
                 if *left <= 0.0 {
                     phase = Phase::Launching;
@@ -149,7 +149,7 @@ fn main() {
                 }
             }
             Phase::Launching => {
-                pt.engine.inputs.throttle = 1.0;
+                pt.engine_mut().inputs.throttle = 1.0;
                 let c = pt.car_mut().unwrap();
                 c.inputs.clutch = (c.inputs.clutch + LAUNCH_ENGAGE_RATE * DT).min(1.0);
                 if c.inputs.clutch >= 1.0 {
@@ -157,14 +157,14 @@ fn main() {
                 }
             }
             Phase::Driving => {
-                pt.engine.inputs.throttle = 1.0;
+                pt.engine_mut().inputs.throttle = 1.0;
                 if rpm >= shift_rpm && gear >= 1 && (gear as usize) < car_cfg.gearbox.ratios.len() {
                     shifts.push((gear, rpm, f64::NAN));
                     phase = Phase::ShiftOpen;
                 }
             }
             Phase::ShiftOpen => {
-                pt.engine.inputs.throttle = 0.0;
+                pt.engine_mut().inputs.throttle = 0.0;
                 let c = pt.car_mut().unwrap();
                 c.inputs.clutch = (c.inputs.clutch - CLUTCH_OPEN_RATE * DT).max(0.0);
                 if c.inputs.clutch <= 0.05 {
@@ -176,9 +176,9 @@ fn main() {
                 let c = pt.car_mut().unwrap();
                 c.inputs.clutch = (c.inputs.clutch + CLUTCH_CLOSE_RATE * DT).min(1.0);
                 if c.inputs.clutch >= 1.0 {
-                    pt.engine.inputs.throttle = 1.0;
+                    pt.engine_mut().inputs.throttle = 1.0;
                     if let Some(s) = shifts.last_mut() {
-                        s.2 = pt.engine.rpm();
+                        s.2 = pt.engine().rpm();
                     }
                     phase = Phase::Driving;
                 }
@@ -186,7 +186,7 @@ fn main() {
         }
 
         pt.step(DT);
-        if let Some(ts) = pt.engine.turbo_state() {
+        if let Some(ts) = pt.engine().turbo_state() {
             // Same rule as spool.rs/sim_thread: recirc valves barely heard.
             let vent_key = if ts.recirc { 0.15 } else { 1.0 } * (ts.vent_kgs + ts.surge_kgs);
             chain.turbo = catback_audio::TurboKeys {
@@ -195,14 +195,14 @@ fn main() {
                 vent: vent_key as f32,
             };
         }
-        wav.push(chain.process(pt.engine.audio_signal() as f32));
+        wav.push(chain.process(pt.engine().audio_signal() as f32));
         t += DT;
 
         let view = pt.car().unwrap().view();
         let v = view.speed_kmh / 3.6;
         if !t_launch.is_nan() {
             let te = t - t_launch;
-            rpm_max_pull = rpm_max_pull.max(pt.engine.rpm());
+            rpm_max_pull = rpm_max_pull.max(pt.engine().rpm());
             if t_60.is_nan() && v >= MPH60 {
                 t_60 = te;
             }
@@ -299,11 +299,11 @@ fn main() {
     let mut pt = build(&eng_cfg, &car_cfg);
     catch_and_idle(&mut pt);
     launch_to(&mut pt, 3, 0.92 * rev_limit, shift_rpm);
-    let rpm_before = pt.engine.rpm();
+    let rpm_before = pt.engine().rpm();
     let kmh = pt.car().unwrap().view().speed_kmh;
     // Clutch out, grab 2nd, dump it.
     while pt.car().unwrap().view().clutch > 0.05 {
-        pt.engine.inputs.throttle = 0.0;
+        pt.engine_mut().inputs.throttle = 0.0;
         pt.car_mut().unwrap().inputs.clutch =
             (pt.car().unwrap().view().clutch - CLUTCH_OPEN_RATE * DT).max(0.0);
         pt.step(DT);
@@ -315,7 +315,7 @@ fn main() {
         let c = pt.car_mut().unwrap();
         c.inputs.clutch = (c.inputs.clutch + 20.0 * DT).min(1.0);
         pt.step(DT);
-        rpm_peak = rpm_peak.max(pt.engine.rpm());
+        rpm_peak = rpm_peak.max(pt.engine().rpm());
     }
     let limit = eng_cfg.ignition.rev_limit_rpm;
     println!(
@@ -341,11 +341,11 @@ fn catch_and_idle(pt: &mut Powertrain) {
     let mut caught = false;
     let mut t = 0.0;
     while t < 4.0 {
-        pt.engine.inputs.ignition = t >= 0.2;
-        if !caught && pt.engine.rpm() > 1000.0 {
+        pt.engine_mut().inputs.ignition = t >= 0.2;
+        if !caught && pt.engine().rpm() > 1000.0 {
             caught = true;
         }
-        pt.engine.inputs.starter = t >= 0.2 && !caught;
+        pt.engine_mut().inputs.starter = t >= 0.2 && !caught;
         pt.step(DT);
         t += DT;
     }
@@ -373,7 +373,7 @@ fn observe(pt: &mut Powertrain, secs: f64) -> (f64, f64, f64) {
     let n = (secs / DT) as usize;
     for _ in 0..n {
         pt.step(DT);
-        let rpm = pt.engine.rpm();
+        let rpm = pt.engine().rpm();
         acc += rpm;
         min = min.min(rpm);
         vmax = vmax.max(pt.car().unwrap().view().speed_kmh);
@@ -387,20 +387,20 @@ fn launch_to(pt: &mut Powertrain, gear: u8, rpm_target: f64, shift_rpm: f64) {
     run(pt, 0.2);
     // Slip it out at part throttle, then drive.
     loop {
-        let rpm = pt.engine.rpm();
+        let rpm = pt.engine().rpm();
         let view = pt.car().unwrap().view();
         let g = view.gear.unwrap_or(0);
         if g >= gear && rpm >= rpm_target {
             return;
         }
         if view.clutch < 1.0 {
-            pt.engine.inputs.throttle = if rpm < 4000.0 { 0.8 } else { 0.3 };
+            pt.engine_mut().inputs.throttle = if rpm < 4000.0 { 0.8 } else { 0.3 };
             let c = pt.car_mut().unwrap();
             c.inputs.clutch = (c.inputs.clutch + LAUNCH_ENGAGE_RATE * DT).min(1.0);
         } else if rpm >= shift_rpm && g < gear {
             // Quick scripted shift.
             while pt.car().unwrap().view().clutch > 0.05 {
-                pt.engine.inputs.throttle = 0.0;
+                pt.engine_mut().inputs.throttle = 0.0;
                 pt.car_mut().unwrap().inputs.clutch =
                     (pt.car().unwrap().view().clutch - CLUTCH_OPEN_RATE * DT).max(0.0);
                 pt.step(DT);
@@ -414,7 +414,7 @@ fn launch_to(pt: &mut Powertrain, gear: u8, rpm_target: f64, shift_rpm: f64) {
             }
             continue;
         } else {
-            pt.engine.inputs.throttle = 1.0;
+            pt.engine_mut().inputs.throttle = 1.0;
         }
         pt.step(DT);
     }

@@ -14,7 +14,8 @@ pub use engine::{
     BankView, CycleTrace, Engine, Gauges, Inputs, MicTap, TurboBankView, TurboState, ViewState,
 };
 pub use powertrain::{
-    AxleStep, Car, DriveInputs, DriveView, Driveline, Dyno, DynoHold, GearRequest, Powertrain, Rig,
+    AxleStep, Car, DriveInputs, DriveView, Driveline, Dyno, DynoHold, GearRequest, PowerSource,
+    Powertrain, Rig,
 };
 pub use turbo::Turbo;
 

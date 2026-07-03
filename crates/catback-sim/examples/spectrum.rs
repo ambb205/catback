@@ -30,7 +30,7 @@ fn main() {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/s54.ron"));
     let cfg = EngineConfig::load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let mut pt = Powertrain::dyno(Engine::from_config(&cfg).expect("build engine"));
-    println!("=== SPECTRUM ANALYSIS: {} ===", pt.engine.name);
+    println!("=== SPECTRUM ANALYSIS: {} ===", pt.engine().name);
     println!("scenario: catch, idle to 3s, throttle pegged 3s-7s, full lift at 7s, end 11s\n");
 
     let params = AudioParams {
@@ -66,19 +66,19 @@ fn main() {
     let mut t = 0.0f64;
     let mut i = 0usize;
     while t < total {
-        pt.engine.inputs.ignition = t >= 0.5;
-        if !caught && pt.engine.rpm() > 1000.0 {
+        pt.engine_mut().inputs.ignition = t >= 0.5;
+        if !caught && pt.engine().rpm() > 1000.0 {
             caught = true;
         }
-        pt.engine.inputs.starter = t >= 0.5 && !caught && t < 3.0;
-        pt.engine.inputs.throttle = if (3.0..7.0).contains(&t) { 1.0 } else { 0.0 };
+        pt.engine_mut().inputs.starter = t >= 0.5 && !caught && t < 3.0;
+        pt.engine_mut().inputs.throttle = if (3.0..7.0).contains(&t) { 1.0 } else { 0.0 };
         let flow = pt.step(DT) as f32;
         flow_sig.push(flow);
-        let sig = pt.engine.audio_signal() as f32;
+        let sig = pt.engine().audio_signal() as f32;
         dry_sig.push(chain_dry.process(sig));
         wet_sig.push(chain_wet.process(sig));
         if i % HOP == 0 {
-            rpm_log.push(pt.engine.rpm() as f32);
+            rpm_log.push(pt.engine().rpm() as f32);
         }
         t += DT;
         i += 1;

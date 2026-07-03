@@ -103,8 +103,8 @@ impl Driver {
 
     /// Move the pedals one tick and write them into the sim inputs.
     pub fn apply(&mut self, pt: &mut Powertrain, dt: f64) {
-        pt.engine.inputs.throttle = self.intent.throttle;
-        let rpm = pt.engine.rpm();
+        pt.source.set_pedal(self.intent.throttle);
+        let rpm = pt.source.rpm();
         let Some(view) = pt.car().map(|c| c.view()) else {
             return;
         };
@@ -192,7 +192,7 @@ impl Driver {
         let brake_target = if self.intent.brake_key { 1.0 } else { 0.0 };
         self.brake += (brake_target - self.brake).clamp(-BRAKE_RATE * dt, BRAKE_RATE * dt);
 
-        pt.engine.inputs.throttle = throttle;
+        pt.source.set_pedal(throttle);
         if let Some(car) = pt.car_mut() {
             car.inputs.clutch = self.clutch;
             car.inputs.brake = self.brake;

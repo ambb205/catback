@@ -12,6 +12,7 @@
 use crate::config::CarConfig;
 use crate::engine::Engine;
 use crate::mechanism::CYCLE;
+use crate::motor::{Motor, MotorState};
 use crate::wrap;
 use std::f64::consts::TAU;
 
@@ -203,12 +204,12 @@ impl Driveline {
         }
     }
 
-    /// One tick: gas network -> shaft torque -> clutch stick-slip ->
-    /// driveline spring against `omega_axle` (the caller-owned wheel-side
-    /// speed, rad/s post final drive). Returns torque at the axle + flow.
-    pub fn step(&mut self, engine: &mut Engine, omega_axle: f64, dt: f64) -> AxleStep {
-        let (t_shaft, flow) = engine.step_gas(dt);
-        let (theta, omega_e) = engine.crank();
+    /// One tick: source torque -> clutch stick-slip -> driveline spring
+    /// against `omega_axle` (the caller-owned wheel-side speed, rad/s post
+    /// final drive). Returns torque at the axle + tailpipe flow.
+    pub fn step(&mut self, source: &mut PowerSource, omega_axle: f64, dt: f64) -> AxleStep {
+        let (t_shaft, flow) = source.step_shaft(dt);
+        let (theta, omega_e) = source.crank();
         self.clutch = self.clutch.clamp(0.0, 1.0);
 
         if let Some((req, ttl)) = self.pending {
@@ -238,7 +239,7 @@ impl Driveline {
         // we check the torque the interface must carry; slipping, kinetic
         // friction at capacity drags the two sides together.
         let cap = self.clutch_capacity * self.clutch;
-        let ie = engine.inertia();
+        let ie = source.inertia();
         let ig = self.input_inertia;
         let a_locked = (t_shaft - t_reaction) / (ie + ig);
         let t_required = ig * a_locked + t_reaction;
@@ -276,7 +277,7 @@ impl Driveline {
             }
         }
         self.omega_shaft = omega_g_new;
-        engine.set_crank(wrap(theta + omega_e_new * dt, CYCLE), omega_e_new);
+        source.set_crank(wrap(theta + omega_e_new * dt, CYCLE), omega_e_new);
 
         // Spring wind-up integrates against the caller's axle speed.
         match ratio {
@@ -359,10 +360,10 @@ impl Car {
         }
     }
 
-    fn step(&mut self, engine: &mut Engine, dt: f64) -> f64 {
+    fn step(&mut self, source: &mut PowerSource, dt: f64) -> f64 {
         self.inputs.brake = self.inputs.brake.clamp(0.0, 1.0);
         self.driveline.clutch = self.inputs.clutch.clamp(0.0, 1.0);
-        let out = self.driveline.step(engine, self.v / self.wheel_r, dt);
+        let out = self.driveline.step(source, self.v / self.wheel_r, dt);
         self.inputs.clutch = self.driveline.clutch;
 
         // Rigid tires: axle torque over radius, straight into the car's
@@ -395,56 +396,180 @@ pub struct Dyno {
     i_acc: f64,
 }
 
+/// The torque-producing unit a Rig loads (ADR-0014). Exactly one per
+/// session; the solver drives either through the same seam.
+pub enum PowerSource {
+    Engine(Engine),
+    Motor(Motor),
+}
+
+impl From<Engine> for PowerSource {
+    fn from(e: Engine) -> Self {
+        PowerSource::Engine(e)
+    }
+}
+
+impl From<Motor> for PowerSource {
+    fn from(m: Motor) -> Self {
+        PowerSource::Motor(m)
+    }
+}
+
+impl PowerSource {
+    /// Advance internal state (gas network / inverter lag) and return
+    /// (shaft torque, tailpipe mass flow). Motors have no tailpipe: flow 0.
+    pub fn step_shaft(&mut self, dt: f64) -> (f64, f64) {
+        match self {
+            PowerSource::Engine(e) => e.step_gas(dt),
+            PowerSource::Motor(m) => (m.step_shaft(dt), 0.0),
+        }
+    }
+
+    pub fn crank(&self) -> (f64, f64) {
+        match self {
+            PowerSource::Engine(e) => e.crank(),
+            PowerSource::Motor(m) => m.crank(),
+        }
+    }
+
+    pub fn set_crank(&mut self, theta: f64, omega: f64) {
+        match self {
+            PowerSource::Engine(e) => e.set_crank(theta, omega),
+            PowerSource::Motor(m) => m.set_crank(theta, omega),
+        }
+    }
+
+    pub fn inertia(&self) -> f64 {
+        match self {
+            PowerSource::Engine(e) => e.inertia(),
+            PowerSource::Motor(m) => m.inertia(),
+        }
+    }
+
+    pub fn rpm(&self) -> f64 {
+        match self {
+            PowerSource::Engine(e) => e.rpm(),
+            PowerSource::Motor(m) => m.rpm(),
+        }
+    }
+
+    /// The accelerator, whatever it commands: engine throttle / motor pedal.
+    pub fn set_pedal(&mut self, v: f64) {
+        match self {
+            PowerSource::Engine(e) => e.inputs.throttle = v,
+            PowerSource::Motor(m) => m.inputs.pedal = v,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            PowerSource::Engine(e) => &e.name,
+            PowerSource::Motor(m) => &m.name,
+        }
+    }
+
+    pub fn as_engine(&self) -> Option<&Engine> {
+        match self {
+            PowerSource::Engine(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    pub fn as_engine_mut(&mut self) -> Option<&mut Engine> {
+        match self {
+            PowerSource::Engine(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    pub fn as_motor(&self) -> Option<&Motor> {
+        match self {
+            PowerSource::Motor(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn as_motor_mut(&mut self) -> Option<&mut Motor> {
+        match self {
+            PowerSource::Motor(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn motor_state(&self) -> Option<MotorState> {
+        self.as_motor().map(|m| m.state())
+    }
+}
+
 /// What the crank is loaded by: the Dyno Brake, or a Car.
 pub enum Rig {
     Dyno(Dyno),
     Car(Car),
 }
 
-/// Engine + Rig, stepped by the one rotational integrator (ADR-0007).
+/// Power Source + Rig, stepped by the one rotational integrator (ADR-0007).
 pub struct Powertrain {
-    pub engine: Engine,
+    pub source: PowerSource,
     pub rig: Rig,
 }
 
 impl Powertrain {
-    pub fn dyno(engine: Engine) -> Self {
+    pub fn dyno(source: impl Into<PowerSource>) -> Self {
         Self {
-            engine,
+            source: source.into(),
             rig: Rig::Dyno(Dyno::default()),
         }
     }
 
-    pub fn with_car(engine: Engine, cfg: &CarConfig) -> Result<Self, String> {
+    pub fn with_car(source: impl Into<PowerSource>, cfg: &CarConfig) -> Result<Self, String> {
         Ok(Self {
-            engine,
+            source: source.into(),
             rig: Rig::Car(Car::from_config(cfg)?),
         })
     }
 
-    /// Advance one step of `dt` seconds: gas network → shaft torque →
-    /// integrate every rotational DOF. Returns tailpipe mass flow (kg/s),
-    /// the raw audio source signal (ADR-0001).
+    /// The mounted Engine, for engine-only harnesses and examples.
+    /// Panics on a Motor source — app code uses `source.as_engine` instead.
+    pub fn engine(&self) -> &Engine {
+        self.source
+            .as_engine()
+            .expect("power source is not an Engine")
+    }
+
+    pub fn engine_mut(&mut self) -> &mut Engine {
+        self.source
+            .as_engine_mut()
+            .expect("power source is not an Engine")
+    }
+
+    pub fn motor_state(&self) -> Option<MotorState> {
+        self.source.motor_state()
+    }
+
+    /// Advance one step of `dt` seconds: source torque → integrate every
+    /// rotational DOF. Returns tailpipe mass flow (kg/s), the raw audio
+    /// source signal for engines (ADR-0001); motors return 0 and speak
+    /// through the EV Voice keys instead (ADR-0015).
     pub fn step(&mut self, dt: f64) -> f64 {
         match &mut self.rig {
             Rig::Dyno(dyno) => {
-                let (t_shaft, flow) = self.engine.step_gas(dt);
-                let (theta, omega) = self.engine.crank();
+                let (t_shaft, flow) = self.source.step_shaft(dt);
+                let (theta, omega) = self.source.crank();
                 if let Some(h) = dyno.hold {
                     // PI on the brake (promoted from examples/steady.rs):
                     // positive error (rpm high) -> more brake. Absorb-only.
-                    let err = self.engine.rpm() - h.rpm;
+                    let err = self.source.rpm() - h.rpm;
                     dyno.i_acc = (dyno.i_acc + err * dt).clamp(-4000.0, 4000.0);
                     dyno.brake_nm = (0.35 * err + 0.9 * dyno.i_acc).clamp(0.0, h.max_nm);
                 }
                 // tanh gives the brake a smooth sign so the crank can settle at rest.
                 let t_net = t_shaft - dyno.brake_nm.max(0.0) * (omega * 2.0).tanh();
-                let omega = omega + t_net / self.engine.inertia() * dt;
+                let omega = omega + t_net / self.source.inertia() * dt;
                 let theta = wrap(theta + omega * dt, CYCLE);
-                self.engine.set_crank(theta, omega);
+                self.source.set_crank(theta, omega);
                 flow
             }
-            Rig::Car(car) => car.step(&mut self.engine, dt),
+            Rig::Car(car) => car.step(&mut self.source, dt),
         }
     }
 

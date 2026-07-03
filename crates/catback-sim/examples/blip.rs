@@ -36,7 +36,7 @@ fn main() {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/s54.ron"));
     let cfg = EngineConfig::load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let mut pt = Powertrain::dyno(Engine::from_config(&cfg).expect("build engine"));
-    println!("=== BLIP ANALYSIS: {} ===", pt.engine.name);
+    println!("=== BLIP ANALYSIS: {} ===", pt.engine().name);
     println!(
         "scenario: catch, WOT to {WOT_END}s, then cycles of {LIFT_S}s lift / {ON_S}s throttle, end {TOTAL}s\n"
     );
@@ -63,11 +63,11 @@ fn main() {
     let mut transitions: Vec<(f64, &'static str)> = Vec::new();
     let mut last_thr = 0.0f64;
     while t < TOTAL {
-        pt.engine.inputs.ignition = t >= 0.5;
-        if !caught && pt.engine.rpm() > 1000.0 {
+        pt.engine_mut().inputs.ignition = t >= 0.5;
+        if !caught && pt.engine().rpm() > 1000.0 {
             caught = true;
         }
-        pt.engine.inputs.starter = t >= 0.5 && !caught && t < 3.0;
+        pt.engine_mut().inputs.starter = t >= 0.5 && !caught && t < 3.0;
         // Allen's repro: full throttle, release to 0, then feather 0 <-> 30%.
         let thr = if t < 3.0 {
             0.0
@@ -87,14 +87,14 @@ fn main() {
             transitions.push((t, if thr > last_thr { "tip-in" } else { "lift" }));
         }
         last_thr = thr;
-        pt.engine.inputs.throttle = thr;
+        pt.engine_mut().inputs.throttle = thr;
         let flow = pt.step(DT) as f32;
         flow_sig.push(flow);
-        dry_sig.push(chain_dry.process(pt.engine.audio_signal() as f32));
+        dry_sig.push(chain_dry.process(pt.engine().audio_signal() as f32));
         if i % HOP == 0 {
-            rpm_log.push(pt.engine.rpm() as f32);
+            rpm_log.push(pt.engine().rpm() as f32);
             thr_log.push(thr as f32);
-            map_log.push(pt.engine.gauges().map_kpa as f32);
+            map_log.push(pt.engine().gauges().map_kpa as f32);
         }
         t += DT;
         i += 1;

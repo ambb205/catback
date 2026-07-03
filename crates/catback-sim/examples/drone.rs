@@ -79,7 +79,7 @@ fn main() {
     catch_and_idle(&mut pt);
     launch_to_gear2(&mut pt, shift_rpm);
 
-    let taps = pt.engine.mic_taps();
+    let taps = pt.engine().mic_taps();
     let n_taps = taps.len();
     let mut names: Vec<String> = taps.iter().map(|(_, l)| l.clone()).collect();
     names.push("FAR FIELD WET (chain+IR)".into());
@@ -91,24 +91,24 @@ fn main() {
     let mut t = 0.0f64;
     let mut i = 0usize;
     loop {
-        pt.engine.inputs.throttle = if t < 0.5 { 1.0 } else { 0.0 };
+        pt.engine_mut().inputs.throttle = if t < 0.5 { 1.0 } else { 0.0 };
         let flow = pt.step(DT);
         for (k, (tap, _)) in taps.iter().enumerate() {
-            sigs[k].push(pt.engine.mic_sample(*tap, flow) as f32);
+            sigs[k].push(pt.engine().mic_sample(*tap, flow) as f32);
         }
-        let sig = pt.engine.audio_signal() as f32;
+        let sig = pt.engine().audio_signal() as f32;
         sigs[n_taps].push(chain_wet.process(sig));
         sigs[n_taps + 1].push(chain_dry.process(sig));
         if i % HOP == 0 {
-            rpm_log.push(pt.engine.rpm() as f32);
+            rpm_log.push(pt.engine().rpm() as f32);
         }
         t += DT;
         i += 1;
-        if (t > 1.0 && pt.engine.rpm() < COAST_END_RPM) || t > 25.0 {
+        if (t > 1.0 && pt.engine().rpm() < COAST_END_RPM) || t > 25.0 {
             break;
         }
     }
-    let rpm_end = pt.engine.rpm();
+    let rpm_end = pt.engine().rpm();
     println!(
         "maneuver: lift at t=0.50s from {shift_rpm:.0} rpm, coast to {rpm_end:.0} rpm over {t:.1}s\n"
     );
@@ -116,7 +116,7 @@ fn main() {
     println!("wrote drone_wet.wav ({t:.1}s)\n");
 
     // ---- predictions to line tones up against ----
-    let view = pt.engine.view();
+    let view = pt.engine().view();
     let bank = &view.banks[0];
     let t_pipe: f32 =
         bank.pipe_cells.iter().map(|(tk, _)| tk).sum::<f32>() / bank.pipe_cells.len() as f32;
@@ -262,11 +262,11 @@ fn catch_and_idle(pt: &mut Powertrain) {
     let mut caught = false;
     let mut t = 0.0;
     while t < 4.0 {
-        pt.engine.inputs.ignition = t >= 0.2;
-        if !caught && pt.engine.rpm() > 1000.0 {
+        pt.engine_mut().inputs.ignition = t >= 0.2;
+        if !caught && pt.engine().rpm() > 1000.0 {
             caught = true;
         }
-        pt.engine.inputs.starter = t >= 0.2 && !caught;
+        pt.engine_mut().inputs.starter = t >= 0.2 && !caught;
         pt.step(DT);
         t += DT;
     }
@@ -280,19 +280,19 @@ fn launch_to_gear2(pt: &mut Powertrain, rpm_target: f64) {
         pt.step(DT);
     }
     loop {
-        let rpm = pt.engine.rpm();
+        let rpm = pt.engine().rpm();
         let view = pt.car().unwrap().view();
         let g = view.gear.unwrap_or(0);
         if g >= 2 && rpm >= rpm_target {
             return;
         }
         if view.clutch < 1.0 {
-            pt.engine.inputs.throttle = if rpm < 4000.0 { 0.8 } else { 0.3 };
+            pt.engine_mut().inputs.throttle = if rpm < 4000.0 { 0.8 } else { 0.3 };
             let c = pt.car_mut().unwrap();
             c.inputs.clutch = (c.inputs.clutch + LAUNCH_ENGAGE_RATE * DT).min(1.0);
         } else if g < 2 && rpm >= 0.75 * rpm_target {
             while pt.car().unwrap().view().clutch > 0.05 {
-                pt.engine.inputs.throttle = 0.0;
+                pt.engine_mut().inputs.throttle = 0.0;
                 pt.car_mut().unwrap().inputs.clutch =
                     (pt.car().unwrap().view().clutch - CLUTCH_OPEN_RATE * DT).max(0.0);
                 pt.step(DT);
@@ -308,7 +308,7 @@ fn launch_to_gear2(pt: &mut Powertrain, rpm_target: f64) {
             }
             continue;
         } else {
-            pt.engine.inputs.throttle = 1.0;
+            pt.engine_mut().inputs.throttle = 1.0;
         }
         pt.step(DT);
     }

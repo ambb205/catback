@@ -82,7 +82,7 @@ pub fn spawn(
         .spawn(move || {
             let mut driver = Driver::default();
             let mut parked_car: Option<Car> = None;
-            let mut mic_taps = pt.engine.mic_taps();
+            let mut mic_taps = pt.engine().mic_taps();
             let mut mic_idx = 0usize;
             let mut rs = Resampler::new(SIM_RATE, out_rate);
             let mut in_buf: Vec<f32> = Vec::new();
@@ -96,8 +96,8 @@ pub fn spawn(
                 while let Ok(cmd) = rx.try_recv() {
                     match cmd {
                         Command::Throttle(v) => driver.intent.throttle = v,
-                        Command::Ignition(b) => pt.engine.inputs.ignition = b,
-                        Command::Starter(b) => pt.engine.inputs.starter = b,
+                        Command::Ignition(b) => pt.engine_mut().inputs.ignition = b,
+                        Command::Starter(b) => pt.engine_mut().inputs.starter = b,
                         Command::Dyno(v) => pt.set_dyno(v),
                         Command::DynoHold(Some(rpm)) => pt.set_dyno_hold(rpm, 2000.0),
                         Command::DynoHold(None) => pt.clear_dyno_hold(),
@@ -139,27 +139,27 @@ pub fn spawn(
                         }
                         Command::LoadEngine(cfg, new_chain) => match Engine::from_config(&cfg) {
                             Ok(mut fresh) => {
-                                fresh.carry_from(&pt.engine);
-                                pt.engine = fresh;
+                                fresh.carry_from(pt.engine());
+                                pt.source = fresh.into();
                                 chain = *new_chain;
-                                mic_taps = pt.engine.mic_taps();
+                                mic_taps = pt.engine().mic_taps();
                                 mic_idx = mic_idx.min(mic_taps.len() - 1);
-                                status = format!("hot-reloaded: {}", pt.engine.name);
+                                status = format!("hot-reloaded: {}", pt.engine().name);
                             }
                             Err(e) => status = format!("CONFIG ERROR: {e}"),
                         },
                         Command::LoadCar(car_cfg, eng_cfg, new_chain) => {
                             match (Engine::from_config(&eng_cfg), Car::from_config(&car_cfg)) {
                                 (Ok(mut fresh), Ok(mut car)) => {
-                                    fresh.carry_from(&pt.engine);
+                                    fresh.carry_from(pt.engine());
                                     if let Some(old) = pt.car().or(parked_car.as_ref()) {
                                         car.carry_from(old);
                                     }
                                     parked_car = None;
-                                    pt.engine = fresh;
+                                    pt.source = fresh.into();
                                     pt.rig = Rig::Car(car);
                                     chain = *new_chain;
-                                    mic_taps = pt.engine.mic_taps();
+                                    mic_taps = pt.engine().mic_taps();
                                     mic_idx = mic_idx.min(mic_taps.len() - 1);
                                     status = format!("hot-reloaded car: {}", car_cfg.name);
                                 }
@@ -181,7 +181,7 @@ pub fn spawn(
                 in_buf.clear();
                 for _ in 0..n_in {
                     let flow = pt.step(DT);
-                    if let Some(ts) = pt.engine.turbo_state() {
+                    if let Some(ts) = pt.engine().turbo_state() {
                         // Same rule as spool.rs: recirc valves are barely heard.
                         let vent_key =
                             if ts.recirc { 0.15 } else { 1.0 } * (ts.vent_kgs + ts.surge_kgs);
@@ -191,7 +191,7 @@ pub fn spawn(
                             vent: vent_key as f32,
                         };
                     }
-                    let sig = pt.engine.mic_sample(mic, flow) as f32;
+                    let sig = pt.engine().mic_sample(mic, flow) as f32;
                     in_buf.push(chain.process(sig));
                 }
                 out_buf.clear();
@@ -216,16 +216,16 @@ pub fn spawn(
                 chunks += 1;
                 if chunks.is_multiple_of(4) {
                     if let Ok(mut snap) = shared.lock() {
-                        snap.gauges = pt.engine.gauges();
-                        snap.view = pt.engine.view();
-                        snap.engine_name = pt.engine.name.clone();
+                        snap.gauges = pt.engine().gauges();
+                        snap.view = pt.engine().view();
+                        snap.engine_name = pt.engine().name.clone();
                         snap.drive = pt.car().map(|c| c.view());
                         snap.car_name = pt.car().map(|c| c.name.clone()).unwrap_or_default();
                         snap.assists = pt.car().map(|_| driver.assists);
                         snap.can_toggle_rig = pt.car().is_some() || parked_car.is_some();
                         snap.mic_label = mic_taps[mic_idx].1.clone();
                         snap.rt_factor = rt_ema;
-                        snap.trace = pt.engine.cycle_trace();
+                        snap.trace = pt.engine().cycle_trace();
                         snap.status = status.clone();
                         snap.scope.clear();
                         snap.scope.extend(scope.iter().copied());
