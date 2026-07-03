@@ -8,10 +8,13 @@
 //! the printout; the Control Car (commuter.ron) has no published figures, so
 //! it gets hard loose-ballpark asserts instead.
 //!
-//! Usage: cargo run --release -p catback-sim --example pull [-- cars/e46_m3.ron | cars/commuter.ron]
+//! Usage: cargo run --release -p catback-sim --example pull [-- cars/e46_m3.ron | cars/commuter.ron | cars/ev_sedan.ron]
 
 use catback_audio::{AudioParams, ExhaustChain};
-use catback_sim::{CarConfig, Engine, EngineConfig, GearRequest, Powertrain, DT, SIM_RATE};
+use catback_sim::config::PowerRef;
+use catback_sim::{
+    CarConfig, Engine, EngineConfig, GearRequest, Motor, MotorConfig, Powertrain, DT, SIM_RATE,
+};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -34,11 +37,16 @@ fn main() {
         .and_then(|p| p.parent())
         .unwrap_or(Path::new("."))
         .to_path_buf();
-    let engine_path = if Path::new(&car_cfg.engine).is_file() {
-        PathBuf::from(&car_cfg.engine)
-    } else {
-        root.join(&car_cfg.engine)
+    let engine_ref = match car_cfg.power_ref().unwrap_or_else(|e| panic!("{e}")) {
+        PowerRef::Engine(e) => e.to_string(),
+        PowerRef::Motor(m) => {
+            let motor_path = resolve_ref(&root, m);
+            let motor_cfg = MotorConfig::load(&motor_path)
+                .unwrap_or_else(|e| panic!("{}: {e}", motor_path.display()));
+            return ev_pull(&car_cfg, &motor_cfg);
+        }
     };
+    let engine_path = resolve_ref(&root, &engine_ref);
     let eng_cfg = EngineConfig::load(&engine_path)
         .unwrap_or_else(|e| panic!("{}: {e}", engine_path.display()));
     println!("=== PULL: {} // {} ===", car_cfg.name, eng_cfg.name);
@@ -131,12 +139,12 @@ fn main() {
     let wall = std::time::Instant::now();
 
     while t < 30.0 {
-        let rpm = pt.engine.rpm();
+        let rpm = pt.engine().rpm();
         let gear = pt.car().unwrap().view().gear.unwrap_or(0);
         match phase {
             Phase::PreRev(ref mut left) => {
                 // Hold ~4500 rpm against the open clutch, then go.
-                pt.engine.inputs.throttle = if rpm < 4500.0 { 0.55 } else { 0.10 };
+                pt.engine_mut().inputs.throttle = if rpm < 4500.0 { 0.55 } else { 0.10 };
                 *left -= DT;
                 if *left <= 0.0 {
                     phase = Phase::Launching;
@@ -144,7 +152,7 @@ fn main() {
                 }
             }
             Phase::Launching => {
-                pt.engine.inputs.throttle = 1.0;
+                pt.engine_mut().inputs.throttle = 1.0;
                 let c = pt.car_mut().unwrap();
                 c.inputs.clutch = (c.inputs.clutch + LAUNCH_ENGAGE_RATE * DT).min(1.0);
                 if c.inputs.clutch >= 1.0 {
@@ -152,14 +160,14 @@ fn main() {
                 }
             }
             Phase::Driving => {
-                pt.engine.inputs.throttle = 1.0;
+                pt.engine_mut().inputs.throttle = 1.0;
                 if rpm >= shift_rpm && gear >= 1 && (gear as usize) < car_cfg.gearbox.ratios.len() {
                     shifts.push((gear, rpm, f64::NAN));
                     phase = Phase::ShiftOpen;
                 }
             }
             Phase::ShiftOpen => {
-                pt.engine.inputs.throttle = 0.0;
+                pt.engine_mut().inputs.throttle = 0.0;
                 let c = pt.car_mut().unwrap();
                 c.inputs.clutch = (c.inputs.clutch - CLUTCH_OPEN_RATE * DT).max(0.0);
                 if c.inputs.clutch <= 0.05 {
@@ -171,9 +179,9 @@ fn main() {
                 let c = pt.car_mut().unwrap();
                 c.inputs.clutch = (c.inputs.clutch + CLUTCH_CLOSE_RATE * DT).min(1.0);
                 if c.inputs.clutch >= 1.0 {
-                    pt.engine.inputs.throttle = 1.0;
+                    pt.engine_mut().inputs.throttle = 1.0;
                     if let Some(s) = shifts.last_mut() {
-                        s.2 = pt.engine.rpm();
+                        s.2 = pt.engine().rpm();
                     }
                     phase = Phase::Driving;
                 }
@@ -181,7 +189,7 @@ fn main() {
         }
 
         pt.step(DT);
-        if let Some(ts) = pt.engine.turbo_state() {
+        if let Some(ts) = pt.engine().turbo_state() {
             // Same rule as spool.rs/sim_thread: recirc valves barely heard.
             let vent_key = if ts.recirc { 0.15 } else { 1.0 } * (ts.vent_kgs + ts.surge_kgs);
             chain.turbo = catback_audio::TurboKeys {
@@ -190,14 +198,14 @@ fn main() {
                 vent: vent_key as f32,
             };
         }
-        wav.push(chain.process(pt.engine.audio_signal() as f32));
+        wav.push(chain.process(pt.engine().audio_signal() as f32));
         t += DT;
 
         let view = pt.car().unwrap().view();
         let v = view.speed_kmh / 3.6;
         if !t_launch.is_nan() {
             let te = t - t_launch;
-            rpm_max_pull = rpm_max_pull.max(pt.engine.rpm());
+            rpm_max_pull = rpm_max_pull.max(pt.engine().rpm());
             if t_60.is_nan() && v >= MPH60 {
                 t_60 = te;
             }
@@ -294,11 +302,11 @@ fn main() {
     let mut pt = build(&eng_cfg, &car_cfg);
     catch_and_idle(&mut pt);
     launch_to(&mut pt, 3, 0.92 * rev_limit, shift_rpm);
-    let rpm_before = pt.engine.rpm();
+    let rpm_before = pt.engine().rpm();
     let kmh = pt.car().unwrap().view().speed_kmh;
     // Clutch out, grab 2nd, dump it.
     while pt.car().unwrap().view().clutch > 0.05 {
-        pt.engine.inputs.throttle = 0.0;
+        pt.engine_mut().inputs.throttle = 0.0;
         pt.car_mut().unwrap().inputs.clutch =
             (pt.car().unwrap().view().clutch - CLUTCH_OPEN_RATE * DT).max(0.0);
         pt.step(DT);
@@ -310,7 +318,7 @@ fn main() {
         let c = pt.car_mut().unwrap();
         c.inputs.clutch = (c.inputs.clutch + 20.0 * DT).min(1.0);
         pt.step(DT);
-        rpm_peak = rpm_peak.max(pt.engine.rpm());
+        rpm_peak = rpm_peak.max(pt.engine().rpm());
     }
     let limit = eng_cfg.ignition.rev_limit_rpm;
     println!(
@@ -326,6 +334,137 @@ fn main() {
     );
 }
 
+fn resolve_ref(root: &Path, r: &str) -> PathBuf {
+    if Path::new(r).is_file() {
+        PathBuf::from(r)
+    } else {
+        root.join(r)
+    }
+}
+
+/// The EV pull: pedal to the floor from rest (no clutch, no shifts), then
+/// lift and let one-pedal regen bring the car back to rest. Bands are
+/// EV-sedan archetype, pinned to the first measured run.
+fn ev_pull(car_cfg: &CarConfig, motor_cfg: &MotorConfig) {
+    use catback_audio::{MotorChain, MotorChainParams, MotorKeys, MotorLevels};
+    println!("=== EV PULL: {} // {} ===", car_cfg.name, motor_cfg.name);
+
+    // Voice/reduction coherence (spec): warn, don't fail.
+    let mech = car_cfg.gearbox.ratios[0] * car_cfg.gearbox.final_drive;
+    if (motor_cfg.reduction() - mech).abs() / mech > 0.02 {
+        println!(
+            "  WARNING: voice tooth product {:.2} vs gearbox reduction {mech:.2} — whine pitch will disagree with road speed",
+            motor_cfg.reduction()
+        );
+    }
+
+    let motor = Motor::from_config(motor_cfg).expect("build motor");
+    let mut pt = Powertrain::with_car(motor, car_cfg).expect("build car");
+
+    // Chain params from the voice config (same derivation as the app).
+    let v = &motor_cfg.voice;
+    let mut mesh_orders = Vec::new();
+    let mut shaft_per_rotor = 1.0f32;
+    for s in &v.gear_stages {
+        mesh_orders.push(shaft_per_rotor * s.teeth_in as f32);
+        shaft_per_rotor *= s.teeth_in as f32 / s.teeth_out as f32;
+    }
+    let p = v.pole_pairs as f32;
+    let mut chain = MotorChain::new(
+        SIM_RATE,
+        MotorChainParams {
+            mesh_orders,
+            mag_orders: [2.0 * p, 4.0 * p],
+            pole_pairs: p,
+            carrier_hz: v.carrier_hz as f32,
+            levels: MotorLevels {
+                volume: motor_cfg.audio.volume as f32,
+                convolution: motor_cfg.audio.convolution as f32,
+                gear: v.gear_level as f32,
+                magnetic: v.magnetic_level as f32,
+                inverter: v.inverter_level as f32,
+                body: v.body_level as f32,
+            },
+        },
+        None,
+    );
+    let mut wav: Vec<f32> = Vec::new();
+    let tick = |pt: &mut Powertrain, wav: &mut Vec<f32>, chain: &mut MotorChain| {
+        pt.step(DT);
+        let m = pt.motor_state().unwrap();
+        chain.keys = MotorKeys {
+            rotor_hz: (m.rpm / 60.0) as f32,
+            torque: (m.torque_nm / m.torque_max_nm) as f32,
+            cmd: m.cmd as f32,
+        };
+        wav.push(chain.process());
+    };
+
+    // Launch: pedal to the floor from rest. No clutch, no shifts.
+    let wall = std::time::Instant::now();
+    let (mut t, mut t_100, mut t_quarter, mut trap_kmh) = (0.0f64, f64::NAN, f64::NAN, 0.0);
+    pt.source.set_pedal(1.0);
+    while t < 30.0 {
+        tick(&mut pt, &mut wav, &mut chain);
+        t += DT;
+        let view = pt.car().unwrap().view();
+        if t_100.is_nan() && view.speed_kmh / 3.6 >= KMH100 {
+            t_100 = t;
+        }
+        if t_quarter.is_nan() && view.distance_m >= QUARTER_M {
+            t_quarter = t;
+            trap_kmh = view.speed_kmh;
+            break;
+        }
+    }
+    let peak_rpm = pt.motor_state().unwrap().rpm;
+
+    // Lift: one-pedal regen to rest — no brake.
+    let soc_lift = pt.motor_state().unwrap().soc;
+    pt.source.set_pedal(0.0);
+    let mut t_stop = f64::NAN;
+    let t0 = t;
+    while t - t0 < 30.0 {
+        tick(&mut pt, &mut wav, &mut chain);
+        t += DT;
+        if t_stop.is_nan() && pt.car().unwrap().view().speed_kmh < 3.0 {
+            t_stop = t - t0;
+            break;
+        }
+    }
+    let soc_rest = pt.motor_state().unwrap().soc;
+    let rt = wall.elapsed().as_secs_f64() / t;
+
+    println!("\n--- EV pull results ---");
+    println!("  0-100 kmh: {t_100:6.2} s   (EV-sedan archetype)");
+    println!("  1/4 mile : {t_quarter:6.2} s @ {trap_kmh:5.1} km/h");
+    println!("  peak motor rpm: {peak_rpm:.0}");
+    println!("  lift at {trap_kmh:.0} km/h -> rest in {t_stop:.1} s on regen alone");
+    println!(
+        "  SOC: {:.1}% at lift -> {:.1}% at rest",
+        soc_lift * 100.0,
+        soc_rest * 100.0
+    );
+    println!("  compute RT/DT = {rt:.2}");
+    write_wav_mono16(Path::new("pull_ev.wav"), &wav, SIM_RATE);
+    println!("  wrote pull_ev.wav ({:.1}s)", wav.len() as f64 * DT);
+
+    // Archetype bands, pinned to the first measured run (5.00 s / 13.29 s,
+    // 2026-07-02) — they catch a broken config or solver regression, not
+    // tenths (control-car doctrine).
+    assert!(
+        (4.2..=5.8).contains(&t_100),
+        "0-100 {t_100:.2} s outside EV-sedan band"
+    );
+    assert!(
+        (12.5..=14.5).contains(&t_quarter),
+        "quarter {t_quarter:.2} s outside band"
+    );
+    assert!(!t_stop.is_nan(), "regen alone must bring the car to rest");
+    assert!(soc_rest > soc_lift, "regen must charge the battery");
+    println!("  archetype bands: PASS");
+}
+
 fn build(eng_cfg: &EngineConfig, car_cfg: &CarConfig) -> Powertrain {
     let engine = Engine::from_config(eng_cfg).expect("build engine");
     Powertrain::with_car(engine, car_cfg).expect("build car")
@@ -336,11 +475,11 @@ fn catch_and_idle(pt: &mut Powertrain) {
     let mut caught = false;
     let mut t = 0.0;
     while t < 4.0 {
-        pt.engine.inputs.ignition = t >= 0.2;
-        if !caught && pt.engine.rpm() > 1000.0 {
+        pt.engine_mut().inputs.ignition = t >= 0.2;
+        if !caught && pt.engine().rpm() > 1000.0 {
             caught = true;
         }
-        pt.engine.inputs.starter = t >= 0.2 && !caught;
+        pt.engine_mut().inputs.starter = t >= 0.2 && !caught;
         pt.step(DT);
         t += DT;
     }
@@ -368,7 +507,7 @@ fn observe(pt: &mut Powertrain, secs: f64) -> (f64, f64, f64) {
     let n = (secs / DT) as usize;
     for _ in 0..n {
         pt.step(DT);
-        let rpm = pt.engine.rpm();
+        let rpm = pt.engine().rpm();
         acc += rpm;
         min = min.min(rpm);
         vmax = vmax.max(pt.car().unwrap().view().speed_kmh);
@@ -382,20 +521,20 @@ fn launch_to(pt: &mut Powertrain, gear: u8, rpm_target: f64, shift_rpm: f64) {
     run(pt, 0.2);
     // Slip it out at part throttle, then drive.
     loop {
-        let rpm = pt.engine.rpm();
+        let rpm = pt.engine().rpm();
         let view = pt.car().unwrap().view();
         let g = view.gear.unwrap_or(0);
         if g >= gear && rpm >= rpm_target {
             return;
         }
         if view.clutch < 1.0 {
-            pt.engine.inputs.throttle = if rpm < 4000.0 { 0.8 } else { 0.3 };
+            pt.engine_mut().inputs.throttle = if rpm < 4000.0 { 0.8 } else { 0.3 };
             let c = pt.car_mut().unwrap();
             c.inputs.clutch = (c.inputs.clutch + LAUNCH_ENGAGE_RATE * DT).min(1.0);
         } else if rpm >= shift_rpm && g < gear {
             // Quick scripted shift.
             while pt.car().unwrap().view().clutch > 0.05 {
-                pt.engine.inputs.throttle = 0.0;
+                pt.engine_mut().inputs.throttle = 0.0;
                 pt.car_mut().unwrap().inputs.clutch =
                     (pt.car().unwrap().view().clutch - CLUTCH_OPEN_RATE * DT).max(0.0);
                 pt.step(DT);
@@ -409,7 +548,7 @@ fn launch_to(pt: &mut Powertrain, gear: u8, rpm_target: f64, shift_rpm: f64) {
             }
             continue;
         } else {
-            pt.engine.inputs.throttle = 1.0;
+            pt.engine_mut().inputs.throttle = 1.0;
         }
         pt.step(DT);
     }

@@ -3,16 +3,19 @@ pub mod config;
 pub mod engine;
 pub mod gas;
 pub mod mechanism;
+pub mod motor;
 pub mod powertrain;
 pub mod turbo;
 pub mod valvetrain;
 
-pub use config::{CarConfig, EngineConfig};
+pub use config::{CarConfig, EngineConfig, MotorConfig};
+pub use motor::{Motor, MotorInputs, MotorState};
 pub use engine::{
     BankView, CycleTrace, Engine, Gauges, Inputs, MicTap, TurboBankView, TurboState, ViewState,
 };
 pub use powertrain::{
-    AxleStep, Car, DriveInputs, DriveView, Driveline, Dyno, DynoHold, GearRequest, Powertrain, Rig,
+    AxleStep, Car, DriveInputs, DriveView, Driveline, Dyno, DynoHold, GearRequest, PowerSource,
+    Powertrain, Rig,
 };
 pub use turbo::Turbo;
 

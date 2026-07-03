@@ -34,12 +34,12 @@ fn lift_off_flow_band_ratio(cfg: EngineConfig, lo_hz: f32, hi_hz: f32) -> f32 {
     let mut caught = false;
     let mut t = 0.0;
     while t < 6.0 {
-        pt.engine.inputs.ignition = t >= 0.5;
-        if !caught && pt.engine.rpm() > 1000.0 {
+        pt.engine_mut().inputs.ignition = t >= 0.5;
+        if !caught && pt.engine().rpm() > 1000.0 {
             caught = true;
         }
-        pt.engine.inputs.starter = t >= 0.5 && !caught && t < 3.0;
-        pt.engine.inputs.throttle = if (3.0..5.0).contains(&t) { 1.0 } else { 0.0 };
+        pt.engine_mut().inputs.starter = t >= 0.5 && !caught && t < 3.0;
+        pt.engine_mut().inputs.throttle = if (3.0..5.0).contains(&t) { 1.0 } else { 0.0 };
         flow.push(pt.step(DT) as f32);
         t += DT;
     }

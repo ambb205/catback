@@ -3,12 +3,13 @@
 mod engine2d;
 mod engine3d;
 mod gauges;
+mod motor2d;
 mod panels;
 mod plots;
 
 use crate::driver::AssistToggles;
 use crate::sim_thread::UiSnapshot;
-use catback_audio::AudioParams;
+use catback_audio::{AudioParams, MotorLevels};
 use egui::{vec2, Color32, FontId, Ui, Vec2};
 
 pub(crate) const BG: Color32 = Color32::from_rgb(11, 11, 14);
@@ -30,6 +31,9 @@ pub struct Controls {
     pub dyno_rpm: f32,
     pub audio: AudioParams,
     pub audio_changed: bool,
+    /// EV Voice levels (motor chains); mirrors `audio` for engines.
+    pub motor_audio: MotorLevels,
+    pub motor_audio_changed: bool,
     pub assists: AssistToggles,
     pub assists_changed: bool,
 }
@@ -45,6 +49,15 @@ impl Default for Controls {
             dyno_rpm: 3000.0,
             audio: AudioParams::default(),
             audio_changed: false,
+            motor_audio: MotorLevels {
+                volume: 1.0,
+                convolution: 0.4,
+                gear: 1.0,
+                magnetic: 0.45,
+                inverter: 0.2,
+                body: 1.0,
+            },
+            motor_audio_changed: false,
             assists: AssistToggles::default(),
             assists_changed: false,
         }
@@ -79,7 +92,7 @@ pub fn draw(
     status: &str,
     torque_scale: f64,
     anim_theta: f64,
-    turbo_spin: f64,
+    aux_spin: f64,
 ) {
     let rev_limit = if snap.gauges.rev_limit_rpm > 0.0 {
         snap.gauges.rev_limit_rpm
@@ -113,11 +126,16 @@ pub fn draw(
                 ui.set_height(main_h);
                 ui.vertical(|ui| {
                     ui.set_width(left_w);
-                    gauge_column(ui, snap, left_w, main_h, rpm_max, rev_limit, torque_scale);
+                    match &snap.motor {
+                        Some(m) => gauge_column_motor(ui, snap, m, left_w, main_h),
+                        None => {
+                            gauge_column(ui, snap, left_w, main_h, rpm_max, rev_limit, torque_scale)
+                        }
+                    }
                 });
                 ui.vertical(|ui| {
                     ui.set_width(center_w);
-                    hero(ui, vec2(center_w, main_h), snap, state, anim_theta, turbo_spin);
+                    hero(ui, vec2(center_w, main_h), snap, state, anim_theta, aux_spin);
                 });
                 ui.vertical(|ui| {
                     panels::controls_column(ui, snap, controls);
@@ -125,13 +143,28 @@ pub fn draw(
             });
             ui.add_space(gap * 0.5);
             ui.horizontal(|ui| {
-                let (combustion_w, dyno_w, audio_w) = (240.0, 300.0, 220.0);
-                let scope_w =
-                    (ui.available_width() - combustion_w - dyno_w - audio_w - 3.0 * gap).max(240.0);
-                plots::scope(ui, &snap.scope, scope_w, bottom_h - 14.0);
-                plots::combustion_panel(ui, snap, combustion_w);
-                plots::dyno_panel(ui, &mut state.dyno, rev_limit, dyno_w, bottom_h - 54.0);
-                panels::audio_panel(ui, controls, &snap.mic_label);
+                if snap.motor.is_some() {
+                    // No combustion panel (a gas-network concept) — the
+                    // scope widens and the EV Voice knobs take the corner.
+                    let (dyno_w, audio_w) = (300.0, 220.0);
+                    let scope_w =
+                        (ui.available_width() - dyno_w - audio_w - 2.0 * gap).max(240.0);
+                    plots::scope(ui, "EV VOICE", &snap.scope, scope_w, bottom_h - 14.0);
+                    plots::dyno_panel(ui, &mut state.dyno, rev_limit, dyno_w, bottom_h - 54.0);
+                    panels::motor_audio_panel(ui, controls);
+                } else {
+                    let (combustion_w, dyno_w, audio_w) = (240.0, 300.0, 220.0);
+                    let scope_w = (ui.available_width()
+                        - combustion_w
+                        - dyno_w
+                        - audio_w
+                        - 3.0 * gap)
+                        .max(240.0);
+                    plots::scope(ui, "TAILPIPE FLOW", &snap.scope, scope_w, bottom_h - 14.0);
+                    plots::combustion_panel(ui, snap, combustion_w);
+                    plots::dyno_panel(ui, &mut state.dyno, rev_limit, dyno_w, bottom_h - 54.0);
+                    panels::audio_panel(ui, controls, &snap.mic_label);
+                }
             });
         });
 }
@@ -209,6 +242,66 @@ fn gauge_column(
     }
 }
 
+/// EV cluster: power is the hero gauge (regen swings negative), battery
+/// bar, motor speed small. The tach yields; there is no redline drama in
+/// an EV — the power meter carries the story.
+fn gauge_column_motor(
+    ui: &mut Ui,
+    snap: &UiSnapshot,
+    m: &catback_sim::MotorState,
+    w: f32,
+    h: f32,
+) {
+    let driving = snap.drive.is_some();
+    let big = if driving {
+        (w * 0.72).min(h * 0.34)
+    } else {
+        (w * 0.96).min(h * 0.46)
+    };
+    let small = (w * 0.47).min(h * 0.24);
+    gauges::gauge(
+        ui,
+        big,
+        "POWER",
+        "KW",
+        m.power_kw,
+        -m.regen_power_max_kw,
+        m.power_max_kw,
+        None,
+    );
+    if let Some(d) = &snap.drive {
+        gauges::gauge(ui, big, "ROAD SPEED", "KM/H", d.speed_kmh, 0.0, 300.0, None);
+    }
+    ui.horizontal(|ui| {
+        gauges::gauge(
+            ui,
+            small,
+            "MOTOR SPEED",
+            "KRPM",
+            m.rpm / 1000.0,
+            0.0,
+            (m.rpm_max / 1000.0).ceil(),
+            None,
+        );
+        gauges::gauge(
+            ui,
+            small,
+            "TORQUE",
+            "NM",
+            m.torque_nm,
+            -m.torque_max_nm * 0.6,
+            m.torque_max_nm,
+            None,
+        );
+    });
+    gauges::bar(
+        ui,
+        &format!("BATTERY {:>3.0}%", m.soc * 100.0),
+        m.soc as f32,
+        CYAN,
+    );
+}
+
 /// Center hero: the 3D engine view, falling back to the 2D cross-section
 /// when `[V]`-toggled or when GL is unavailable.
 fn hero(
@@ -217,16 +310,22 @@ fn hero(
     snap: &UiSnapshot,
     state: &mut CockpitState,
     anim_theta: f64,
-    turbo_spin: f64,
+    aux_spin: f64,
 ) {
+    // Motors get the minimal placeholder section in both view modes;
+    // the artsy pass is a later phase (spec).
+    if let Some(m) = &snap.motor {
+        motor2d::motor_view(ui, size, m, aux_spin);
+        return;
+    }
     if state.view3d
         && state
             .engine3d
-            .show(ui, size, &snap.view, anim_theta, turbo_spin)
+            .show(ui, size, &snap.view, anim_theta, aux_spin)
     {
         return;
     }
-    engine2d::engine_view(ui, size, snap, anim_theta, turbo_spin);
+    engine2d::engine_view(ui, size, snap, anim_theta, aux_spin);
     if state.view3d && state.engine3d.failed() {
         ui.label(mono("3D VIEW UNAVAILABLE — 2D FALLBACK", 10.0, WARN));
     }

@@ -43,7 +43,7 @@ fn main() {
     let mut wav: Vec<f32> = Vec::new();
 
     hold_at(&mut pt, HOLD_RPM, 3.0, 0.12, &mut chain, &mut wav); // settle at part throttle
-    pt.engine.inputs.throttle = 1.0; // the step; lag clock starts now
+    pt.engine_mut().inputs.throttle = 1.0; // the step; lag clock starts now
     let mut t = 0.0f64;
     let mut t_boost = f64::NAN;
     let mut shaft_peak = 0.0f64;
@@ -53,7 +53,7 @@ fn main() {
     while t < 6.0 {
         step_held(&mut pt, HOLD_RPM, &mut chain, &mut wav);
         t += DT;
-        let ts = pt.engine.turbo_state().unwrap();
+        let ts = pt.engine().turbo_state().unwrap();
         shaft_peak = shaft_peak.max(ts.shaft_rpm);
         load_peak = load_peak.max(ts.load);
         if t_boost.is_nan() && ts.boost_kpa >= 0.9 * target {
@@ -66,13 +66,13 @@ fn main() {
     let boost_held = boost_tail.iter().sum::<f64>() / boost_tail.len() as f64;
 
     // Lift: BOV event.
-    pt.engine.inputs.throttle = 0.0;
+    pt.engine_mut().inputs.throttle = 0.0;
     let (mut vent_peak, mut boost_after) = (0.0f64, f64::NAN);
     let mut t_lift = 0.0;
     while t_lift < 1.0 {
         step_held(&mut pt, HOLD_RPM, &mut chain, &mut wav);
         t_lift += DT;
-        let ts = pt.engine.turbo_state().unwrap();
+        let ts = pt.engine().turbo_state().unwrap();
         vent_peak = vent_peak.max(ts.vent_kgs + ts.surge_kgs);
         if t_lift >= 0.8 && boost_after.is_nan() {
             boost_after = ts.boost_kpa;
@@ -128,17 +128,17 @@ fn main() {
     let mut pt = rig(&cfg2);
     let mut chain2 = ExhaustChain::new(SIM_RATE, chain_params, ir.as_deref());
     hold_at(&mut pt, HOLD_RPM, 3.0, 0.12, &mut chain2, &mut wav);
-    pt.engine.inputs.throttle = 1.0;
+    pt.engine_mut().inputs.throttle = 1.0;
     for _ in 0..(4.0 / DT) as usize {
         step_held(&mut pt, HOLD_RPM, &mut chain2, &mut wav);
     }
-    pt.engine.inputs.throttle = 0.0;
+    pt.engine_mut().inputs.throttle = 0.0;
     let (mut onsets, mut prev_surge) = (0usize, 0.0f64);
     let mut t_f = 0.0;
     while t_f < 1.2 {
         step_held(&mut pt, HOLD_RPM, &mut chain2, &mut wav);
         t_f += DT;
-        let s = pt.engine.turbo_state().unwrap().surge_kgs;
+        let s = pt.engine().turbo_state().unwrap().surge_kgs;
         if prev_surge <= 1e-4 && s > 1e-4 {
             onsets += 1;
         }
@@ -171,11 +171,11 @@ fn rig(cfg: &EngineConfig) -> Powertrain {
     let mut caught = false;
     let mut t = 0.0;
     while t < 4.0 {
-        pt.engine.inputs.ignition = t >= 0.2;
-        if !caught && pt.engine.rpm() > 1000.0 {
+        pt.engine_mut().inputs.ignition = t >= 0.2;
+        if !caught && pt.engine().rpm() > 1000.0 {
             caught = true;
         }
-        pt.engine.inputs.starter = t >= 0.2 && !caught;
+        pt.engine_mut().inputs.starter = t >= 0.2 && !caught;
         pt.step(DT);
         t += DT;
     }
@@ -185,11 +185,11 @@ fn rig(cfg: &EngineConfig) -> Powertrain {
 
 /// One dyno-held step: PI brake toward `rpm`, chain fed with turbo keys.
 fn step_held(pt: &mut Powertrain, rpm: f64, chain: &mut ExhaustChain, wav: &mut Vec<f32>) {
-    let err = pt.engine.rpm() - rpm;
+    let err = pt.engine().rpm() - rpm;
     let brake = (pt.dyno_nm() + KI * err * DT).clamp(0.0, 900.0);
     pt.set_dyno((brake + KP * err).clamp(0.0, 900.0));
     pt.step(DT);
-    if let Some(ts) = pt.engine.turbo_state() {
+    if let Some(ts) = pt.engine().turbo_state() {
         // Same rule as sim_thread: recirc valves are heard barely at all.
         let vent_key = if ts.recirc { 0.15 } else { 1.0 } * (ts.vent_kgs + ts.surge_kgs);
         chain.turbo = TurboKeys {
@@ -198,7 +198,7 @@ fn step_held(pt: &mut Powertrain, rpm: f64, chain: &mut ExhaustChain, wav: &mut 
             vent: vent_key as f32,
         };
     }
-    wav.push(chain.process(pt.engine.audio_signal() as f32));
+    wav.push(chain.process(pt.engine().audio_signal() as f32));
 }
 
 fn hold_at(
@@ -209,7 +209,7 @@ fn hold_at(
     chain: &mut ExhaustChain,
     wav: &mut Vec<f32>,
 ) {
-    pt.engine.inputs.throttle = throttle;
+    pt.engine_mut().inputs.throttle = throttle;
     for _ in 0..(secs / DT) as usize {
         step_held(pt, rpm, chain, wav);
     }

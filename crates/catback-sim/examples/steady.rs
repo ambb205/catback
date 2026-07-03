@@ -44,7 +44,7 @@ fn main() {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/s54.ron"));
     let cfg = EngineConfig::load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let mut pt = Powertrain::dyno(Engine::from_config(&cfg).expect("build engine"));
-    println!("=== STEADY-STATE ANALYSIS: {} ===", pt.engine.name);
+    println!("=== STEADY-STATE ANALYSIS: {} ===", pt.engine().name);
 
     let params = AudioParams {
         volume: cfg.audio.volume as f32,
@@ -89,11 +89,11 @@ fn main() {
     let mut t = 0.0f64;
     let mut caught = false;
     while t < 3.0 {
-        pt.engine.inputs.ignition = t >= 0.2;
-        if !caught && pt.engine.rpm() > 1000.0 {
+        pt.engine_mut().inputs.ignition = t >= 0.2;
+        if !caught && pt.engine().rpm() > 1000.0 {
             caught = true;
         }
-        pt.engine.inputs.starter = t >= 0.2 && !caught;
+        pt.engine_mut().inputs.starter = t >= 0.2 && !caught;
         pt.step(DT);
         t += DT;
     }
@@ -147,7 +147,7 @@ fn main() {
             },
         ];
 
-        pt.engine.inputs.throttle = throttle;
+        pt.engine_mut().inputs.throttle = throttle;
         // Speed-hold dyno (the PI lives in Powertrain now): pin the target,
         // read the brake torque back for the printout.
         pt.set_dyno_hold(target, 2000.0);
@@ -167,7 +167,7 @@ fn main() {
                 }
             }
             if capturing {
-                rpm_acc += pt.engine.rpm();
+                rpm_acc += pt.engine().rpm();
                 rpm_n += 1;
             }
             phase_t += DT;

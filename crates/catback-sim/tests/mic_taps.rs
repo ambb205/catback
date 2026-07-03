@@ -17,25 +17,25 @@ fn walk_all_taps(cfg_str: &str) -> usize {
     let mut caught = false;
     let mut t = 0.0;
     while t < 4.0 {
-        pt.engine.inputs.ignition = t >= 0.2;
-        if !caught && pt.engine.rpm() > 1000.0 {
+        pt.engine_mut().inputs.ignition = t >= 0.2;
+        if !caught && pt.engine().rpm() > 1000.0 {
             caught = true;
         }
-        pt.engine.inputs.starter = t >= 0.2 && !caught;
-        pt.engine.inputs.throttle = if t >= 2.5 { 0.3 } else { 0.0 };
+        pt.engine_mut().inputs.starter = t >= 0.2 && !caught;
+        pt.engine_mut().inputs.throttle = if t >= 2.5 { 0.3 } else { 0.0 };
         pt.step(DT);
         t += DT;
     }
     assert!(caught, "engine never caught");
 
-    let taps = pt.engine.mic_taps();
+    let taps = pt.engine().mic_taps();
     assert_eq!(taps[0].1, "HEADER SUM (DEFAULT)");
 
     for (tap, label) in &taps {
         let (mut min, mut max) = (f64::MAX, f64::MIN);
         for _ in 0..(0.5 / DT) as usize {
             let flow = pt.step(DT);
-            let s = pt.engine.mic_sample(*tap, flow);
+            let s = pt.engine().mic_sample(*tap, flow);
             assert!(s.is_finite(), "{label}: non-finite sample");
             min = min.min(s);
             max = max.max(s);

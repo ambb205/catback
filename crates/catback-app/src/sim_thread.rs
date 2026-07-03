@@ -4,17 +4,29 @@
 //! nothing on the audio callback path ever locks.
 
 use crate::driver::{AssistToggles, Driver};
-use catback_audio::{AudioParams, ExhaustChain, Resampler};
+use catback_audio::{AudioParams, ExhaustChain, MotorChain, MotorKeys, MotorLevels, Resampler};
 use catback_sim::powertrain::Rig;
 use catback_sim::{
-    Car, CarConfig, CycleTrace, DriveView, Engine, EngineConfig, Gauges, GearRequest, Powertrain,
-    ViewState, DT, SIM_RATE,
+    Car, CarConfig, CycleTrace, DriveView, Engine, EngineConfig, Gauges, GearRequest, MicTap,
+    Motor, MotorConfig, MotorState, PowerSource, Powertrain, ViewState, DT, SIM_RATE,
 };
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+/// The presentation chain for whichever Power Source is mounted.
+pub enum Chain {
+    Exhaust(ExhaustChain),
+    Motor(MotorChain),
+}
+
+/// A Power Source config on its way to the sim thread (ADR-0014).
+pub enum SourceCfg {
+    Engine(Box<EngineConfig>),
+    Motor(Box<MotorConfig>),
+}
 
 pub enum Command {
     Throttle(f64),
@@ -33,22 +45,26 @@ pub enum Command {
     /// Swap between the Car rig and the Dyno (the car is parked, not lost).
     ToggleRig,
     Assists(AssistToggles),
-    /// Live audio-chain knob change from the cockpit.
+    /// Live audio-chain knob change from the cockpit (engine chains).
     Audio(AudioParams),
+    /// Live EV Voice level change (motor chains).
+    MotorAudio(MotorLevels),
     /// Step the virtual mic through the engine's tap list (±1).
     MicCycle(i32),
-    /// New engine plus its ready-built presentation chain (the app resolves
-    /// and loads the impulse response so this thread never touches disk).
-    /// The current Rig is kept — engine swaps drop into the same car.
-    LoadEngine(Box<EngineConfig>, Box<ExhaustChain>),
-    /// New car (with its engine and chain); drive state carries over.
-    LoadCar(Box<CarConfig>, Box<EngineConfig>, Box<ExhaustChain>),
+    /// New power source plus its ready-built presentation chain (the app
+    /// resolves and loads the impulse response so this thread never touches
+    /// disk). The current Rig is kept — source swaps drop into the same car.
+    LoadSource(SourceCfg, Box<Chain>),
+    /// New car (with its power source and chain); drive state carries over.
+    LoadCar(Box<CarConfig>, SourceCfg, Box<Chain>),
 }
 
 #[derive(Clone, Default)]
 pub struct UiSnapshot {
     pub gauges: Gauges,
     pub view: ViewState,
+    /// `Some` when a Motor is mounted — the EV cluster's data (ADR-0014).
+    pub motor: Option<MotorState>,
     pub engine_name: String,
     /// `Some` when the engine is mounted in a Car rig.
     pub drive: Option<DriveView>,
@@ -56,7 +72,8 @@ pub struct UiSnapshot {
     pub assists: Option<AssistToggles>,
     /// A car is loaded (mounted or parked), so `[G]` can swap rigs.
     pub can_toggle_rig: bool,
-    /// Where the virtual mic listens (see `Engine::mic_taps`).
+    /// Where the virtual mic listens (see `Engine::mic_taps`); empty for a
+    /// Motor (the mic walks the gas network, which a Motor doesn't have).
     pub mic_label: String,
     /// Compute time / simulated time; must stay below 1.0 for real-time audio.
     pub rt_factor: f32,
@@ -69,9 +86,40 @@ pub struct UiSnapshot {
 const OUT_CHUNK: usize = 256;
 const SCOPE_LEN: usize = 1024;
 
+/// Build a fresh source from config, carrying state from a same-kind old
+/// source (engine→engine keeps crank + heat; motor→motor keeps ω + SOC;
+/// a kind swap starts fresh).
+fn build_source(src: SourceCfg, old: &PowerSource) -> Result<PowerSource, String> {
+    match src {
+        SourceCfg::Engine(cfg) => {
+            let mut fresh = Engine::from_config(&cfg)?;
+            if let Some(e) = old.as_engine() {
+                fresh.carry_from(e);
+            }
+            Ok(PowerSource::Engine(fresh))
+        }
+        SourceCfg::Motor(cfg) => {
+            let mut fresh = Motor::from_config(&cfg)?;
+            if let Some(m) = old.as_motor() {
+                fresh.carry_from(m);
+            }
+            Ok(PowerSource::Motor(fresh))
+        }
+    }
+}
+
+fn refresh_mics(pt: &Powertrain, mic_taps: &mut Vec<(MicTap, String)>, mic_idx: &mut usize) {
+    *mic_taps = pt
+        .source
+        .as_engine()
+        .map(|e| e.mic_taps())
+        .unwrap_or_default();
+    *mic_idx = (*mic_idx).min(mic_taps.len().saturating_sub(1));
+}
+
 pub fn spawn(
     mut pt: Powertrain,
-    mut chain: ExhaustChain,
+    mut chain: Chain,
     mut producer: rtrb::Producer<f32>,
     out_rate: u32,
     rx: Receiver<Command>,
@@ -82,7 +130,11 @@ pub fn spawn(
         .spawn(move || {
             let mut driver = Driver::default();
             let mut parked_car: Option<Car> = None;
-            let mut mic_taps = pt.engine.mic_taps();
+            let mut mic_taps = pt
+                .source
+                .as_engine()
+                .map(|e| e.mic_taps())
+                .unwrap_or_default();
             let mut mic_idx = 0usize;
             let mut rs = Resampler::new(SIM_RATE, out_rate);
             let mut in_buf: Vec<f32> = Vec::new();
@@ -96,8 +148,16 @@ pub fn spawn(
                 while let Ok(cmd) = rx.try_recv() {
                     match cmd {
                         Command::Throttle(v) => driver.intent.throttle = v,
-                        Command::Ignition(b) => pt.engine.inputs.ignition = b,
-                        Command::Starter(b) => pt.engine.inputs.starter = b,
+                        Command::Ignition(b) => {
+                            if let Some(e) = pt.source.as_engine_mut() {
+                                e.inputs.ignition = b;
+                            }
+                        }
+                        Command::Starter(b) => {
+                            if let Some(e) = pt.source.as_engine_mut() {
+                                e.inputs.starter = b;
+                            }
+                        }
                         Command::Dyno(v) => pt.set_dyno(v),
                         Command::DynoHold(Some(rpm)) => pt.set_dyno_hold(rpm, 2000.0),
                         Command::DynoHold(None) => pt.clear_dyno_hold(),
@@ -131,36 +191,45 @@ pub fn spawn(
                             }
                         }
                         Command::Assists(a) => driver.assists = a,
-                        Command::Audio(p) => chain.set_params(p),
-                        Command::MicCycle(delta) => {
-                            let n = mic_taps.len() as i32;
-                            mic_idx = ((mic_idx as i32 + delta).rem_euclid(n)) as usize;
-                            status = format!("mic: {}", mic_taps[mic_idx].1);
-                        }
-                        Command::LoadEngine(cfg, new_chain) => match Engine::from_config(&cfg) {
-                            Ok(mut fresh) => {
-                                fresh.carry_from(&pt.engine);
-                                pt.engine = fresh;
-                                chain = *new_chain;
-                                mic_taps = pt.engine.mic_taps();
-                                mic_idx = mic_idx.min(mic_taps.len() - 1);
-                                status = format!("hot-reloaded: {}", pt.engine.name);
+                        Command::Audio(p) => {
+                            if let Chain::Exhaust(ch) = &mut chain {
+                                ch.set_params(p);
                             }
-                            Err(e) => status = format!("CONFIG ERROR: {e}"),
-                        },
-                        Command::LoadCar(car_cfg, eng_cfg, new_chain) => {
-                            match (Engine::from_config(&eng_cfg), Car::from_config(&car_cfg)) {
-                                (Ok(mut fresh), Ok(mut car)) => {
-                                    fresh.carry_from(&pt.engine);
+                        }
+                        Command::MotorAudio(lv) => {
+                            if let Chain::Motor(ch) = &mut chain {
+                                ch.set_levels(lv);
+                            }
+                        }
+                        Command::MicCycle(delta) => {
+                            if !mic_taps.is_empty() {
+                                let n = mic_taps.len() as i32;
+                                mic_idx = ((mic_idx as i32 + delta).rem_euclid(n)) as usize;
+                                status = format!("mic: {}", mic_taps[mic_idx].1);
+                            }
+                        }
+                        Command::LoadSource(src, new_chain) => {
+                            match build_source(src, &pt.source) {
+                                Ok(fresh) => {
+                                    pt.source = fresh;
+                                    chain = *new_chain;
+                                    refresh_mics(&pt, &mut mic_taps, &mut mic_idx);
+                                    status = format!("hot-reloaded: {}", pt.source.name());
+                                }
+                                Err(e) => status = format!("CONFIG ERROR: {e}"),
+                            }
+                        }
+                        Command::LoadCar(car_cfg, src, new_chain) => {
+                            match (build_source(src, &pt.source), Car::from_config(&car_cfg)) {
+                                (Ok(fresh), Ok(mut car)) => {
                                     if let Some(old) = pt.car().or(parked_car.as_ref()) {
                                         car.carry_from(old);
                                     }
                                     parked_car = None;
-                                    pt.engine = fresh;
+                                    pt.source = fresh;
                                     pt.rig = Rig::Car(car);
                                     chain = *new_chain;
-                                    mic_taps = pt.engine.mic_taps();
-                                    mic_idx = mic_idx.min(mic_taps.len() - 1);
+                                    refresh_mics(&pt, &mut mic_taps, &mut mic_idx);
                                     status = format!("hot-reloaded car: {}", car_cfg.name);
                                 }
                                 (Err(e), _) | (_, Err(e)) => status = format!("CONFIG ERROR: {e}"),
@@ -177,22 +246,40 @@ pub fn spawn(
                 let n_in = rs.needed_input(OUT_CHUNK);
                 let started = Instant::now();
                 driver.apply(&mut pt, n_in as f64 * DT);
-                let mic = mic_taps[mic_idx].0;
+                let mic = mic_taps.get(mic_idx).map(|t| t.0);
                 in_buf.clear();
                 for _ in 0..n_in {
                     let flow = pt.step(DT);
-                    if let Some(ts) = pt.engine.turbo_state() {
-                        // Same rule as spool.rs: recirc valves are barely heard.
-                        let vent_key =
-                            if ts.recirc { 0.15 } else { 1.0 } * (ts.vent_kgs + ts.surge_kgs);
-                        chain.turbo = catback_audio::TurboKeys {
-                            shaft_hz: (ts.shaft_rpm / 60.0) as f32,
-                            load: ts.load as f32,
-                            vent: vent_key as f32,
-                        };
-                    }
-                    let sig = pt.engine.mic_sample(mic, flow) as f32;
-                    in_buf.push(chain.process(sig));
+                    let s = match &mut chain {
+                        Chain::Exhaust(ch) => {
+                            if let Some(ts) = pt.source.as_engine().and_then(|e| e.turbo_state()) {
+                                // Same rule as spool.rs: recirc valves are barely heard.
+                                let vent_key = if ts.recirc { 0.15 } else { 1.0 }
+                                    * (ts.vent_kgs + ts.surge_kgs);
+                                ch.turbo = catback_audio::TurboKeys {
+                                    shaft_hz: (ts.shaft_rpm / 60.0) as f32,
+                                    load: ts.load as f32,
+                                    vent: vent_key as f32,
+                                };
+                            }
+                            let sig = match (pt.source.as_engine(), mic) {
+                                (Some(e), Some(m)) => e.mic_sample(m, flow) as f32,
+                                _ => 0.0,
+                            };
+                            ch.process(sig)
+                        }
+                        Chain::Motor(ch) => {
+                            if let Some(m) = pt.motor_state() {
+                                ch.keys = MotorKeys {
+                                    rotor_hz: (m.rpm / 60.0) as f32,
+                                    torque: (m.torque_nm / m.torque_max_nm) as f32,
+                                    cmd: m.cmd as f32,
+                                };
+                            }
+                            ch.process()
+                        }
+                    };
+                    in_buf.push(s);
                 }
                 out_buf.clear();
                 rs.process(&in_buf, &mut out_buf);
@@ -216,16 +303,42 @@ pub fn spawn(
                 chunks += 1;
                 if chunks.is_multiple_of(4) {
                     if let Ok(mut snap) = shared.lock() {
-                        snap.gauges = pt.engine.gauges();
-                        snap.view = pt.engine.view();
-                        snap.engine_name = pt.engine.name.clone();
+                        snap.motor = pt.motor_state();
+                        match pt.source.as_engine() {
+                            Some(e) => {
+                                snap.gauges = e.gauges();
+                                snap.view = e.view();
+                                snap.trace = e.cycle_trace();
+                                snap.mic_label = mic_taps
+                                    .get(mic_idx)
+                                    .map(|t| t.1.clone())
+                                    .unwrap_or_default();
+                            }
+                            None => {
+                                // Motor: synthesize the shared gauge basics;
+                                // the EV cluster reads snap.motor for the rest.
+                                let m = snap.motor.clone().unwrap_or_default();
+                                snap.gauges = Gauges {
+                                    rpm: m.rpm,
+                                    torque_nm: m.torque_nm,
+                                    throttle: driver.intent.throttle,
+                                    // A mounted Motor is READY; this also
+                                    // gates dyno-curve recording.
+                                    ignition: true,
+                                    rev_limit_rpm: m.rpm_max,
+                                    ..Default::default()
+                                };
+                                snap.view = Default::default();
+                                snap.trace = Default::default();
+                                snap.mic_label = String::new();
+                            }
+                        }
+                        snap.engine_name = pt.source.name().to_string();
                         snap.drive = pt.car().map(|c| c.view());
                         snap.car_name = pt.car().map(|c| c.name.clone()).unwrap_or_default();
                         snap.assists = pt.car().map(|_| driver.assists);
                         snap.can_toggle_rig = pt.car().is_some() || parked_car.is_some();
-                        snap.mic_label = mic_taps[mic_idx].1.clone();
                         snap.rt_factor = rt_ema;
-                        snap.trace = pt.engine.cycle_trace();
                         snap.status = status.clone();
                         snap.scope.clear();
                         snap.scope.extend(scope.iter().copied());

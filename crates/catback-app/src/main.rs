@@ -6,10 +6,13 @@ mod hotreload;
 mod sim_thread;
 
 use anyhow::{anyhow, Context};
-use catback_audio::{AudioParams, ExhaustChain};
-use catback_sim::{CarConfig, Engine, EngineConfig, GearRequest, Powertrain, SIM_RATE};
+use catback_audio::{AudioParams, ExhaustChain, MotorChain, MotorChainParams, MotorLevels};
+use catback_sim::config::PowerRef;
+use catback_sim::{
+    CarConfig, Engine, EngineConfig, GearRequest, Motor, MotorConfig, Powertrain, SIM_RATE,
+};
 use cockpit::Controls;
-use sim_thread::{Command, UiSnapshot};
+use sim_thread::{Chain, Command, SourceCfg, UiSnapshot};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -50,8 +53,9 @@ struct App {
     /// UI-side crank angle: advanced by ω each frame, nudged toward the sim's
     /// snapshot so the animation is smooth between ~47 Hz snapshots.
     anim_theta: f64,
-    /// UI-side turbo impeller angle (geared-down display spin; visual only).
-    turbo_spin: f64,
+    /// UI-side auxiliary spin angle (visual only, geared far down): the turbo
+    /// impeller on an engine, the rotor + gears on a motor.
+    aux_spin: f64,
 }
 
 fn config_dir(name: &str) -> PathBuf {
@@ -77,9 +81,41 @@ fn params_from(cfg: &EngineConfig) -> AudioParams {
     }
 }
 
-/// Build the presentation chain for a config, loading its impulse response.
-/// IR paths are workspace-root-relative; falls back to resolving beside the
-/// engine file's parent. Returns the chain plus a status note.
+fn motor_levels_from(cfg: &MotorConfig) -> MotorLevels {
+    MotorLevels {
+        volume: cfg.audio.volume as f32,
+        convolution: cfg.audio.convolution as f32,
+        gear: cfg.voice.gear_level as f32,
+        magnetic: cfg.voice.magnetic_level as f32,
+        inverter: cfg.voice.inverter_level as f32,
+        body: cfg.voice.body_level as f32,
+    }
+}
+
+/// EV Voice layout from the motor config (ADR-0015): mesh orders walk the
+/// reduction stages (stage N's mesh = its input-shaft speed × teeth_in),
+/// magnetic orders are the dominant 2p/4p force harmonics.
+fn motor_chain_params(cfg: &MotorConfig) -> MotorChainParams {
+    let v = &cfg.voice;
+    let mut mesh_orders = Vec::new();
+    let mut shaft_per_rotor = 1.0f32;
+    for s in &v.gear_stages {
+        mesh_orders.push(shaft_per_rotor * s.teeth_in as f32);
+        shaft_per_rotor *= s.teeth_in as f32 / s.teeth_out as f32;
+    }
+    let p = v.pole_pairs as f32;
+    MotorChainParams {
+        mesh_orders,
+        mag_orders: [2.0 * p, 4.0 * p],
+        pole_pairs: p,
+        carrier_hz: v.carrier_hz as f32,
+        levels: motor_levels_from(cfg),
+    }
+}
+
+/// Build the presentation chain for an engine config, loading its impulse
+/// response. IR paths are workspace-root-relative; falls back to resolving
+/// beside the config file's parent. Returns the chain plus a status note.
 fn build_chain(cfg: &EngineConfig, engine_path: &Path) -> (ExhaustChain, String) {
     let params = params_from(cfg);
     let a = &cfg.audio;
@@ -118,26 +154,61 @@ fn build_chain(cfg: &EngineConfig, engine_path: &Path) -> (ExhaustChain, String)
     }
 }
 
-/// Resolve a car's engine reference: as-is, else workspace-root-relative
-/// (the car file's parent's parent, mirroring IR resolution).
-fn resolve_engine_path(car_path: &Path, engine_ref: &str) -> PathBuf {
-    let candidate = PathBuf::from(engine_ref);
+/// Build the EV Voice chain for a motor config (same IR resolution rules).
+fn build_motor_chain(cfg: &MotorConfig, motor_path: &Path) -> (MotorChain, String) {
+    let ir = cfg.audio.impulse_response.as_ref().and_then(|rel| {
+        let candidate = PathBuf::from(rel);
+        let path = if candidate.is_file() {
+            candidate
+        } else {
+            motor_path
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|root| root.join(rel))
+                .unwrap_or(candidate)
+        };
+        catback_audio::load_ir_wav(&path, SIM_RATE).ok()
+    });
+    let note = if ir.is_some() { "IR loaded" } else { "dry (no IR)" };
+    (
+        MotorChain::new(SIM_RATE, motor_chain_params(cfg), ir.as_deref()),
+        note.into(),
+    )
+}
+
+/// A whine whose pitch disagrees with road speed is subtly, corrosively
+/// wrong — warn when the voice tooth product and the gearbox disagree.
+fn reduction_warning(cfg: &MotorConfig, car: &CarConfig) -> Option<String> {
+    let mech = car.gearbox.ratios.first()? * car.gearbox.final_drive;
+    ((cfg.reduction() - mech).abs() / mech > 0.02).then(|| {
+        format!(
+            "WARNING: voice reduction {:.2} ≠ gearbox {:.2}",
+            cfg.reduction(),
+            mech
+        )
+    })
+}
+
+/// Resolve a car's power-source reference: as-is, else workspace-root-
+/// relative (the car file's parent's parent, mirroring IR resolution).
+fn resolve_ref_path(car_path: &Path, r: &str) -> PathBuf {
+    let candidate = PathBuf::from(r);
     if candidate.is_file() {
         return candidate;
     }
     car_path
         .parent()
         .and_then(|p| p.parent())
-        .map(|root| root.join(engine_ref))
+        .map(|root| root.join(r))
         .unwrap_or(candidate)
 }
 
-/// A `.ron` on disk is either a car or an engine; parse decides (a car file
-/// has `engine`/`mass_kg`, an engine file has `mechanism`, so exactly one
-/// deserializes).
+/// A `.ron` on disk is a car, an engine, or a motor; parse decides (each has
+/// disjoint required fields, so exactly one deserializes).
 enum LoadedConfig {
     Car(Box<CarConfig>, PathBuf),
     Engine(Box<EngineConfig>),
+    Motor(Box<MotorConfig>),
 }
 
 fn load_config(path: &Path) -> Result<LoadedConfig, String> {
@@ -145,48 +216,79 @@ fn load_config(path: &Path) -> Result<LoadedConfig, String> {
     if let Ok(car) = CarConfig::from_ron_str(&s) {
         return Ok(LoadedConfig::Car(Box::new(car), path.to_path_buf()));
     }
-    EngineConfig::from_ron_str(&s).map(|e| LoadedConfig::Engine(Box::new(e)))
+    if let Ok(e) = EngineConfig::from_ron_str(&s) {
+        return Ok(LoadedConfig::Engine(Box::new(e)));
+    }
+    MotorConfig::from_ron_str(&s).map(|m| LoadedConfig::Motor(Box::new(m)))
 }
 
 impl App {
     fn new() -> anyhow::Result<Self> {
         let engines = config_dir("engines");
         let cars = config_dir("cars");
+        let motors = config_dir("motors");
         let path = std::env::args()
             .nth(1)
             .map(PathBuf::from)
             .unwrap_or_else(|| engines.join("thumper.ron"));
 
         let loaded = load_config(&path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
-        let (pt, engine_cfg, status) = match loaded {
+        let mut controls = Controls::default();
+        let (pt, chain, status) = match loaded {
             LoadedConfig::Car(car_cfg, car_path) => {
-                let engine_path = resolve_engine_path(&car_path, &car_cfg.engine);
-                let cfg = EngineConfig::load(&engine_path)
-                    .map_err(|e| anyhow!("{}: {e}", engine_path.display()))?;
-                let engine = Engine::from_config(&cfg).map_err(|e| anyhow!(e))?;
-                let pt = Powertrain::with_car(engine, &car_cfg).map_err(|e| anyhow!(e))?;
-                let status = format!("loaded {} · {}", car_cfg.name, cfg.name);
-                (pt, cfg, status)
+                match car_cfg.power_ref().map_err(|e| anyhow!(e))? {
+                    PowerRef::Engine(eref) => {
+                        let engine_path = resolve_ref_path(&car_path, eref);
+                        let cfg = EngineConfig::load(&engine_path)
+                            .map_err(|e| anyhow!("{}: {e}", engine_path.display()))?;
+                        let engine = Engine::from_config(&cfg).map_err(|e| anyhow!(e))?;
+                        let pt = Powertrain::with_car(engine, &car_cfg).map_err(|e| anyhow!(e))?;
+                        let (chain, note) = build_chain(&cfg, &engine_path);
+                        controls.audio = params_from(&cfg);
+                        let status = format!("loaded {} · {} · {note}", car_cfg.name, cfg.name);
+                        (pt, Chain::Exhaust(chain), status)
+                    }
+                    PowerRef::Motor(mref) => {
+                        let motor_path = resolve_ref_path(&car_path, mref);
+                        let cfg = MotorConfig::load(&motor_path)
+                            .map_err(|e| anyhow!("{}: {e}", motor_path.display()))?;
+                        let motor = Motor::from_config(&cfg).map_err(|e| anyhow!(e))?;
+                        let pt = Powertrain::with_car(motor, &car_cfg).map_err(|e| anyhow!(e))?;
+                        let (chain, note) = build_motor_chain(&cfg, &motor_path);
+                        controls.motor_audio = motor_levels_from(&cfg);
+                        let warn = reduction_warning(&cfg, &car_cfg)
+                            .map(|w| format!(" · {w}"))
+                            .unwrap_or_default();
+                        let status =
+                            format!("loaded {} · {} · {note}{warn}", car_cfg.name, cfg.name);
+                        (pt, Chain::Motor(chain), status)
+                    }
+                }
             }
             LoadedConfig::Engine(cfg) => {
                 let engine = Engine::from_config(&cfg).map_err(|e| anyhow!(e))?;
-                let status = format!("loaded {}", engine.name);
-                (Powertrain::dyno(engine), *cfg, status)
+                let (chain, note) = build_chain(&cfg, &path);
+                controls.audio = params_from(&cfg);
+                let status = format!("loaded {} · {note}", engine.name);
+                (Powertrain::dyno(engine), Chain::Exhaust(chain), status)
+            }
+            LoadedConfig::Motor(cfg) => {
+                let motor = Motor::from_config(&cfg).map_err(|e| anyhow!(e))?;
+                let (chain, note) = build_motor_chain(&cfg, &path);
+                controls.motor_audio = motor_levels_from(&cfg);
+                let status = format!("loaded {} · {note}", motor.name);
+                (Powertrain::dyno(motor), Chain::Motor(chain), status)
             }
         };
-        let (chain, chain_note) = build_chain(&engine_cfg, &path);
 
         let (audio, producer) = catback_audio::start(4096, SIM_RATE).map_err(|e| anyhow!(e))?;
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Mutex::new(UiSnapshot::default()));
         sim_thread::spawn(pt, chain, producer, audio.sample_rate, rx, shared.clone());
         let (watcher, watch_rx) =
-            hotreload::watch(&[engines.as_path(), cars.as_path()]).context("watch config dirs")?;
+            hotreload::watch(&[engines.as_path(), cars.as_path(), motors.as_path()])
+                .context("watch config dirs")?;
 
-        let controls = Controls {
-            audio: params_from(&engine_cfg),
-            ..Default::default()
-        };
         Ok(Self {
             shared,
             tx,
@@ -194,12 +296,12 @@ impl App {
             _watcher: watcher,
             watch_rx,
             pending_reload: None,
-            status: format!("{status} · {chain_note}"),
+            status,
             controls,
             cockpit: cockpit::CockpitState::default(),
             torque_scale: 80.0,
             anim_theta: 0.0,
-            turbo_spin: 0.0,
+            aux_spin: 0.0,
         })
     }
 
@@ -212,26 +314,60 @@ impl App {
             if at.elapsed() > Duration::from_millis(150) {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 match load_config(&path) {
-                    Ok(LoadedConfig::Car(car_cfg, car_path)) => {
-                        let engine_path = resolve_engine_path(&car_path, &car_cfg.engine);
-                        match EngineConfig::load(&engine_path) {
-                            Ok(cfg) => {
-                                let (chain, chain_note) = build_chain(&cfg, &engine_path);
-                                self.controls.audio = params_from(&cfg);
-                                let _ = self.tx.send(Command::LoadCar(
-                                    car_cfg,
-                                    Box::new(cfg),
-                                    Box::new(chain),
-                                ));
-                                self.status = format!("reloading {name} · {chain_note}");
+                    Ok(LoadedConfig::Car(car_cfg, car_path)) => match car_cfg.power_ref() {
+                        Ok(PowerRef::Engine(eref)) => {
+                            let engine_path = resolve_ref_path(&car_path, eref);
+                            match EngineConfig::load(&engine_path) {
+                                Ok(cfg) => {
+                                    let (chain, chain_note) = build_chain(&cfg, &engine_path);
+                                    self.controls.audio = params_from(&cfg);
+                                    let _ = self.tx.send(Command::LoadCar(
+                                        car_cfg,
+                                        SourceCfg::Engine(Box::new(cfg)),
+                                        Box::new(Chain::Exhaust(chain)),
+                                    ));
+                                    self.status = format!("reloading {name} · {chain_note}");
+                                }
+                                Err(e) => self.status = format!("RELOAD ERROR: {e}"),
                             }
-                            Err(e) => self.status = format!("RELOAD ERROR: {e}"),
                         }
-                    }
+                        Ok(PowerRef::Motor(mref)) => {
+                            let motor_path = resolve_ref_path(&car_path, mref);
+                            match MotorConfig::load(&motor_path) {
+                                Ok(cfg) => {
+                                    let (chain, chain_note) = build_motor_chain(&cfg, &motor_path);
+                                    self.controls.motor_audio = motor_levels_from(&cfg);
+                                    let warn = reduction_warning(&cfg, &car_cfg)
+                                        .map(|w| format!(" · {w}"))
+                                        .unwrap_or_default();
+                                    let _ = self.tx.send(Command::LoadCar(
+                                        car_cfg,
+                                        SourceCfg::Motor(Box::new(cfg)),
+                                        Box::new(Chain::Motor(chain)),
+                                    ));
+                                    self.status = format!("reloading {name} · {chain_note}{warn}");
+                                }
+                                Err(e) => self.status = format!("RELOAD ERROR: {e}"),
+                            }
+                        }
+                        Err(e) => self.status = format!("RELOAD ERROR: {e}"),
+                    },
                     Ok(LoadedConfig::Engine(cfg)) => {
                         let (chain, chain_note) = build_chain(&cfg, &path);
                         self.controls.audio = params_from(&cfg);
-                        let _ = self.tx.send(Command::LoadEngine(cfg, Box::new(chain)));
+                        let _ = self.tx.send(Command::LoadSource(
+                            SourceCfg::Engine(cfg),
+                            Box::new(Chain::Exhaust(chain)),
+                        ));
+                        self.status = format!("reloading {name} · {chain_note}");
+                    }
+                    Ok(LoadedConfig::Motor(cfg)) => {
+                        let (chain, chain_note) = build_motor_chain(&cfg, &path);
+                        self.controls.motor_audio = motor_levels_from(&cfg);
+                        let _ = self.tx.send(Command::LoadSource(
+                            SourceCfg::Motor(cfg),
+                            Box::new(Chain::Motor(chain)),
+                        ));
                         self.status = format!("reloading {name} · {chain_note}");
                     }
                     Err(e) => self.status = format!("RELOAD ERROR: {e}"),
@@ -325,6 +461,10 @@ impl App {
             let _ = self.tx.send(Command::Audio(self.controls.audio));
             self.controls.audio_changed = false;
         }
+        if self.controls.motor_audio_changed {
+            let _ = self.tx.send(Command::MotorAudio(self.controls.motor_audio));
+            self.controls.motor_audio_changed = false;
+        }
         if self.controls.assists_changed {
             let _ = self.tx.send(Command::Assists(self.controls.assists));
             self.controls.assists_changed = false;
@@ -357,12 +497,18 @@ impl eframe::App for App {
         };
         self.anim_theta = catback_sim::wrap(self.anim_theta + signed * 0.15, cycle);
 
-        // Turbo impeller display spin: real shaft speed is a strobing blur at
-        // frame rate, so show it geared down 50:1 — readable, visual-only.
-        if let Some(tb) = snap.view.banks.iter().find_map(|b| b.turbo.as_ref()) {
+        // Auxiliary display spin: real shaft speeds are a strobing blur at
+        // frame rate, so gear them down — turbo 50:1, motor rotor 20:1.
+        if let Some(m) = &snap.motor {
+            let disp_rpm = m.rpm / 20.0;
+            self.aux_spin = catback_sim::wrap(
+                self.aux_spin + disp_rpm / 60.0 * std::f64::consts::TAU * dt,
+                std::f64::consts::TAU,
+            );
+        } else if let Some(tb) = snap.view.banks.iter().find_map(|b| b.turbo.as_ref()) {
             let disp_rpm = tb.shaft_rpm as f64 / 50.0;
-            self.turbo_spin = catback_sim::wrap(
-                self.turbo_spin + disp_rpm / 60.0 * std::f64::consts::TAU * dt,
+            self.aux_spin = catback_sim::wrap(
+                self.aux_spin + disp_rpm / 60.0 * std::f64::consts::TAU * dt,
                 std::f64::consts::TAU,
             );
         }
@@ -375,7 +521,7 @@ impl eframe::App for App {
             &self.status,
             self.torque_scale,
             self.anim_theta,
-            self.turbo_spin,
+            self.aux_spin,
         );
 
         // The cockpit animates continuously.

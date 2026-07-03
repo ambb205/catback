@@ -1,0 +1,23 @@
+// EV Sedan — the Showcase EV (archetype bands, not published figures).
+// Model-3-class: ~1750 kg, 9:1 single reduction, low drag. No clutch
+// section: motor cars run a permanently locked driveline (ADR-0014).
+CarConfig(
+    name: "EV Sedan",
+    motor: "motors/ev_sedan.ron",
+
+    mass_kg: 1750.0,
+    wheel_radius_m: 0.334,  // 235/45 R18, loaded
+    drag_cda_m2: 0.51,      // Cd ~0.23 × A ~2.22 m²
+    rolling_coeff: 0.010,
+    brake_force_n: 16000.0,
+
+    gearbox: (
+        ratios: [9.0],
+        final_drive: 1.0,
+        input_inertia_kgm2: 0.01,
+    ),
+    driveline: (
+        stiffness_nm_per_rad: 40000.0,
+        damping_nms_per_rad: 300.0,
+    ),
+)

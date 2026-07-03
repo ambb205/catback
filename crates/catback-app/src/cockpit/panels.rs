@@ -25,13 +25,36 @@ pub(crate) fn header(ui: &mut Ui, snap: &UiSnapshot, status: &str) {
     });
 }
 
-/// Right column: LEDs, pedals/dyno, gear + assists, key hints.
+/// Right column: LEDs, pedals/dyno, gear + assists, key hints. An EV drops
+/// ignition/starter/clutch/gear for READY + one-pedal hints.
 pub(crate) fn controls_column(ui: &mut Ui, snap: &UiSnapshot, controls: &mut Controls) {
-    led(ui, snap.gauges.ignition, "IGNITION");
-    led(ui, snap.gauges.starter, "STARTER");
+    let ev = snap.motor.is_some();
+    if ev {
+        led(ui, snap.gauges.ignition, "READY");
+    } else {
+        led(ui, snap.gauges.ignition, "IGNITION");
+        led(ui, snap.gauges.starter, "STARTER");
+    }
     ui.add_space(10.0);
-    bar(ui, "THROTTLE", snap.gauges.throttle as f32, CYAN);
+    bar(
+        ui,
+        if ev { "PEDAL" } else { "THROTTLE" },
+        snap.gauges.throttle as f32,
+        CYAN,
+    );
     match &snap.drive {
+        Some(d) if ev => {
+            bar(ui, "BRAKE", d.brake as f32, NEEDLE);
+            ui.add_space(10.0);
+            for hint in [
+                "[W] PEDAL (ONE-PEDAL)",
+                "[SPACE] BRAKE  [R] RESET",
+                "[G] RIG: TO DYNO",
+                "[V] VIEW",
+            ] {
+                ui.label(mono(hint, 12.0, DIM));
+            }
+        }
         Some(d) => {
             bar(ui, "CLUTCH", d.clutch as f32, ACCENT);
             bar(ui, "BRAKE", d.brake as f32, NEEDLE);
@@ -70,13 +93,19 @@ pub(crate) fn controls_column(ui: &mut Ui, snap: &UiSnapshot, controls: &mut Con
                 );
             }
             ui.add_space(14.0);
-            for hint in [
-                "[W]  THROTTLE",
-                "[S]  STARTER (HOLD)",
-                "[I]  IGNITION",
-                "[V]  VIEW 3D/2D",
-            ] {
-                ui.label(mono(hint, 12.0, DIM));
+            if ev {
+                for hint in ["[W]  PEDAL", "[V]  VIEW"] {
+                    ui.label(mono(hint, 12.0, DIM));
+                }
+            } else {
+                for hint in [
+                    "[W]  THROTTLE",
+                    "[S]  STARTER (HOLD)",
+                    "[I]  IGNITION",
+                    "[V]  VIEW 3D/2D",
+                ] {
+                    ui.label(mono(hint, 12.0, DIM));
+                }
             }
             if snap.can_toggle_rig {
                 ui.label(mono("[G]  RIG: TO CAR", 12.0, DIM));
@@ -150,5 +179,25 @@ pub(crate) fn audio_panel(ui: &mut Ui, controls: &mut Controls, mic_label: &str)
         if !mic_label.is_empty() {
             ui.label(mono(&format!("[M] MIC· {mic_label}"), 11.0, DIM));
         }
+    });
+}
+
+/// EV Voice post cluster: five drag knobs (ADR-0015's whole knob surface).
+pub(crate) fn motor_audio_panel(ui: &mut Ui, controls: &mut Controls) {
+    ui.vertical(|ui| {
+        ui.label(mono("EV VOICE", 12.0, DIM));
+        let a = &mut controls.motor_audio;
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed |= knob(ui, "VOL", &mut a.volume, 0.0, 2.0);
+            changed |= knob(ui, "CONV", &mut a.convolution, 0.0, 1.0);
+            changed |= knob(ui, "GEAR", &mut a.gear, 0.0, 2.0);
+        });
+        ui.horizontal(|ui| {
+            changed |= knob(ui, "MAG", &mut a.magnetic, 0.0, 2.0);
+            changed |= knob(ui, "INV", &mut a.inverter, 0.0, 2.0);
+            changed |= knob(ui, "BODY", &mut a.body, 0.0, 2.0);
+        });
+        controls.motor_audio_changed |= changed;
     });
 }

@@ -74,11 +74,11 @@ fn run_script(cfg: &EngineConfig, ir: Option<&[f32]>) -> Vec<Capture> {
     let mut t = 0.0;
     let mut caught = false;
     while t < 3.0 {
-        sim.engine.inputs.ignition = t >= 0.2;
-        if !caught && sim.engine.rpm() > 1000.0 {
+        sim.engine_mut().inputs.ignition = t >= 0.2;
+        if !caught && sim.engine().rpm() > 1000.0 {
             caught = true;
         }
-        sim.engine.inputs.starter = t >= 0.2 && !caught;
+        sim.engine_mut().inputs.starter = t >= 0.2 && !caught;
         chain.process(sim.step(DT) as f32);
         t += DT;
     }
@@ -89,7 +89,7 @@ fn run_script(cfg: &EngineConfig, ir: Option<&[f32]>) -> Vec<Capture> {
     // Dyno-held steady points at 60% and 80% of the limiter.
     for frac in [0.6, 0.8] {
         let target = frac * cfg.ignition.rev_limit_rpm;
-        sim.engine.inputs.throttle = 0.85;
+        sim.engine_mut().inputs.throttle = 0.85;
         let mut i_acc = 0.0f64;
         let mut cap = Capture {
             label: if frac < 0.7 {
@@ -102,7 +102,7 @@ fn run_script(cfg: &EngineConfig, ir: Option<&[f32]>) -> Vec<Capture> {
         };
         let mut pt = 0.0;
         while pt < 4.0 {
-            let err = sim.engine.rpm() - target;
+            let err = sim.engine().rpm() - target;
             i_acc = (i_acc + err * DT).clamp(-4000.0, 4000.0);
             sim.set_dyno((0.35 * err + 0.9 * i_acc).clamp(0.0, 2000.0));
             let flow = sim.step(DT) as f32;
@@ -118,13 +118,13 @@ fn run_script(cfg: &EngineConfig, ir: Option<&[f32]>) -> Vec<Capture> {
 
     // Free-rev blip to the limiter, then full lift: overrun capture.
     sim.set_dyno(0.0);
-    sim.engine.inputs.throttle = 1.0;
+    sim.engine_mut().inputs.throttle = 1.0;
     let mut pt = 0.0;
     while pt < 1.2 {
         chain.process(sim.step(DT) as f32);
         pt += DT;
     }
-    sim.engine.inputs.throttle = 0.0;
+    sim.engine_mut().inputs.throttle = 0.0;
     let mut cap = Capture {
         label: "overrun",
         flow: Vec::new(),
