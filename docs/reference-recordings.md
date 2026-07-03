@@ -35,6 +35,19 @@ and pins links):
 - "turbo flutter no bov chu chu" — the surge flutter reference (the sim's
   `bov: None` config experiment should sound like this)
 
+## Showcase EV: EV Sedan (Model-3-class, single motor RWD) — candidates
+
+Listen for: near-silence at rest, a clean whine rising smoothly with speed
+and getting louder under hard acceleration, the same whine falling back down
+on lift (one-pedal regen), a faint high steady hiss at parking-lot speeds
+(the inverter), no exhaust character of any kind. Badge-free listening —
+judge the KIND of sound (search-query candidates; Allen listens and pins
+links):
+
+- "tesla model 3 acceleration interior sound" — the full pull whine arc
+- "tesla model 3 regen braking sound" — the descending regen voice
+- "ev motor whine slow speed parking" — the inverter layer in isolation
+
 ## Hot Hatch 1.8T (small turbo, recirc valve) — candidates
 
 Listen for how LITTLE turbo you hear: a faint whoosh on boost, a soft sigh
