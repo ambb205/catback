@@ -364,6 +364,11 @@ pub struct MotorVoiceConfig {
     pub magnetic_level: f64,
     #[serde(default = "default_level")]
     pub inverter_level: f64,
+    /// Broadband gear-contact/bearing roar under the tones, keyed to
+    /// speed × load. This is what keeps the whine from reading as a pure
+    /// sci-fi tone cluster.
+    #[serde(default = "default_level")]
+    pub body_level: f64,
 }
 
 fn default_level() -> f64 {

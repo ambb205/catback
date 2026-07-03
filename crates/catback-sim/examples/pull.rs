@@ -383,6 +383,7 @@ fn ev_pull(car_cfg: &CarConfig, motor_cfg: &MotorConfig) {
                 gear: v.gear_level as f32,
                 magnetic: v.magnetic_level as f32,
                 inverter: v.inverter_level as f32,
+                body: v.body_level as f32,
             },
         },
         None,

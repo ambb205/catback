@@ -196,6 +196,7 @@ pub(crate) fn motor_audio_panel(ui: &mut Ui, controls: &mut Controls) {
         ui.horizontal(|ui| {
             changed |= knob(ui, "MAG", &mut a.magnetic, 0.0, 2.0);
             changed |= knob(ui, "INV", &mut a.inverter, 0.0, 2.0);
+            changed |= knob(ui, "BODY", &mut a.body, 0.0, 2.0);
         });
         controls.motor_audio_changed |= changed;
     });

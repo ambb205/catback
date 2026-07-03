@@ -413,6 +413,8 @@ pub struct MotorLevels {
     pub gear: f32,
     pub magnetic: f32,
     pub inverter: f32,
+    /// Broadband roar under the tones (speed × load keyed).
+    pub body: f32,
 }
 
 /// Static voice layout, derived from MotorVoiceConfig by the app:
@@ -436,6 +438,16 @@ const EV_GEAR_H2: f32 = 0.4;
 const EV_MAG_GAIN: f32 = 0.012;
 const EV_INV_GAIN: f32 = 0.006;
 const EV_INV_SIDEBAND: f32 = 0.5;
+/// The inverter carrier fades as speed rises (in a real car it's masked by
+/// road noise once moving; a constant 10 kHz tone reads as a flying saucer).
+const EV_INV_SPEED_FADE: f32 = 0.7;
+/// Broadband body: white → one-pole LP, gain keyed to speed × load.
+const EV_BODY_GAIN: f32 = 0.03;
+const A_EV_BODY: f32 = 0.15;
+/// Slow amplitude shimmer on the tonal layers (~15 Hz noise, 25% depth) —
+/// a pure tone stops being pure, same doctrine as the exhaust jitter.
+const EV_AM_DEPTH: f32 = 0.25;
+const A_EV_AM: f32 = 0.002;
 
 /// The EV Voice (ADR-0015): additive partials, every frequency and gain a
 /// function of the keys. Reuses the exhaust chain's tail — optional room IR,
@@ -447,6 +459,10 @@ pub struct MotorChain {
     /// mesh (2 per stage) + magnetic (2) + carrier (3) oscillator phases.
     phases: Vec<f32>,
     conv: Option<Convolver>,
+    rng: u32,
+    /// Slow noise for the tonal shimmer and the body's LP state.
+    am_lp: f32,
+    body_lp: f32,
     lev_peak: f32,
     lev_gain: f32,
     out_lp: f32,
@@ -462,6 +478,9 @@ impl MotorChain {
             dt: 1.0 / sim_rate as f32,
             phases: vec![0.0; n],
             conv: ir.and_then(|ir| Convolver::new(ir, CONV_BLOCK)),
+            rng: 0x9E37_79B9,
+            am_lp: 0.0,
+            body_lp: 0.0,
             lev_peak: 0.0,
             lev_gain: 1.0,
             out_lp: 0.0,
@@ -472,6 +491,13 @@ impl MotorChain {
 
     pub fn set_levels(&mut self, levels: MotorLevels) {
         self.params.levels = levels;
+    }
+
+    fn white(&mut self) -> f32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        self.rng as f32 / u32::MAX as f32 * 2.0 - 1.0
     }
 
     /// Advance one oscillator and return its contribution, or 0 if culled.
@@ -487,8 +513,15 @@ impl MotorChain {
         let k = self.keys;
         let lv = self.params.levels;
         let load = k.torque.abs().min(1.0);
+        let spd = (k.rotor_hz / 250.0).min(1.0);
         let mut y = 0.0f32;
         let mut i = 0;
+
+        // Slow shimmer on the tonal layers: without it the sines are
+        // laboratory-pure and the whole voice reads flying-saucer.
+        let w = self.white();
+        self.am_lp += (w - self.am_lp) * A_EV_AM;
+        let shimmer = 1.0 - EV_AM_DEPTH + EV_AM_DEPTH * self.am_lp * 12.0;
 
         // Gear whine: fundamental + 2nd harmonic per mesh, gain ∝ torque.
         for &ord in &self.params.mesh_orders {
@@ -498,32 +531,39 @@ impl MotorChain {
                     * lvl
                     * lv.gear
                     * load
+                    * shimmer
                     * EV_GEAR_GAIN;
                 i += 1;
             }
         }
         // Magnetic whine: dominant force harmonics, grows with speed & load.
-        let spd = (k.rotor_hz / 250.0).min(1.0);
         for &ord in &self.params.mag_orders {
             let f = k.rotor_hz * ord;
             y += Self::osc(&mut self.phases[i], f, self.dt)
                 * lv.magnetic
                 * (0.25 + 0.75 * load)
                 * spd
+                * shimmer
                 * EV_MAG_GAIN;
             i += 1;
         }
-        // Inverter: carrier + sidebands spreading at ±2·f_elec, gain ∝ cmd.
+        // Inverter: carrier + sidebands spreading at ±2·f_elec, gain ∝ cmd,
+        // fading with speed (its real-world signature is parking-lot speeds).
         let fe = self.params.pole_pairs * k.rotor_hz;
+        let inv_gain = lv.inverter * k.cmd * (1.0 - EV_INV_SPEED_FADE * spd) * EV_INV_GAIN;
         for (df, lvl) in [
             (0.0, 1.0),
             (2.0 * fe, EV_INV_SIDEBAND),
             (-2.0 * fe, EV_INV_SIDEBAND),
         ] {
             let f = self.params.carrier_hz + df;
-            y += Self::osc(&mut self.phases[i], f, self.dt) * lvl * lv.inverter * k.cmd * EV_INV_GAIN;
+            y += Self::osc(&mut self.phases[i], f, self.dt) * lvl * inv_gain;
             i += 1;
         }
+        // Body: broadband gear-contact/bearing roar under the tones, rising
+        // with speed and load. This grounds the whine in a machine.
+        self.body_lp += (w - self.body_lp) * A_EV_BODY;
+        y += self.body_lp * lv.body * load * spd * EV_BODY_GAIN;
 
         if let Some(conv) = &mut self.conv {
             let wet = conv.process(y);
@@ -785,6 +825,7 @@ mod tests {
                 gear: 1.0,
                 magnetic: 1.0,
                 inverter: 1.0,
+                body: 1.0,
             },
         }
     }
@@ -833,6 +874,7 @@ mod tests {
         let mut p = motor_params();
         p.levels.magnetic = 0.0;
         p.levels.inverter = 0.0;
+        p.levels.body = 0.0;
         p.mesh_orders = vec![21.0];
         let keys = MotorKeys {
             rotor_hz: 1000.0,

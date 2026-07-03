@@ -16,8 +16,9 @@ MotorConfig(
         pole_pairs: 3,
         carrier_hz: 10000.0,
         gear_level: 1.0,
-        magnetic_level: 0.6,
-        inverter_level: 0.4,
+        magnetic_level: 0.45,
+        inverter_level: 0.2,
+        body_level: 1.0,
     ),
     audio: ( impulse_response: None, convolution: 0.4, volume: 1.0 ),
 )

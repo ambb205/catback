@@ -88,6 +88,7 @@ fn motor_levels_from(cfg: &MotorConfig) -> MotorLevels {
         gear: cfg.voice.gear_level as f32,
         magnetic: cfg.voice.magnetic_level as f32,
         inverter: cfg.voice.inverter_level as f32,
+        body: cfg.voice.body_level as f32,
     }
 }
 
