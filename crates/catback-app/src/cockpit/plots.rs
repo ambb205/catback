@@ -369,13 +369,14 @@ pub(crate) fn dyno_panel(ui: &mut Ui, dyno: &mut DynoCurve, rev_limit: f64, w: f
     });
 }
 
-/// Tailpipe waveform: normalized amplitude, so fixed ±1 range, no x labels.
-pub(crate) fn scope(ui: &mut Ui, samples: &[f32], w: f32, h: f32) {
+/// Output waveform (tailpipe flow / EV voice): normalized amplitude, so
+/// fixed ±1 range, no x labels.
+pub(crate) fn scope(ui: &mut Ui, label: &'static str, samples: &[f32], w: f32, h: f32) {
     plot_line(
         ui,
         vec2(w, h),
         &PlotSpec {
-            label: "TAILPIPE FLOW",
+            label,
             unit: "",
             color: ACCENT,
             x_range: (0.0, 1.0),
