@@ -392,6 +392,165 @@ impl ExhaustChain {
     }
 }
 
+/// Per-sample physical motor state driving the EV Voice (ADR-0015).
+/// Zero keys = digital silence — an EV at rest is quiet.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MotorKeys {
+    /// Rotor mechanical rotation, Hz (rpm / 60).
+    pub rotor_hz: f32,
+    /// Shaft torque / torque_max, signed (−1..1). |torque| keys gear and
+    /// magnetic gain, so regen sings the same voice descending.
+    pub torque: f32,
+    /// |torque command| / torque_max, 0..1 — the inverter current proxy.
+    pub cmd: f32,
+}
+
+/// Live-tweakable EV Voice levels (cockpit knobs + config trims).
+#[derive(Clone, Copy, Debug)]
+pub struct MotorLevels {
+    pub volume: f32,
+    pub convolution: f32,
+    pub gear: f32,
+    pub magnetic: f32,
+    pub inverter: f32,
+}
+
+/// Static voice layout, derived from MotorVoiceConfig by the app:
+/// mesh_orders[i] = mesh cycles per rotor revolution for stage i,
+/// mag_orders = [2p, 4p] (dominant magnetic-force harmonics).
+#[derive(Clone, Debug)]
+pub struct MotorChainParams {
+    pub mesh_orders: Vec<f32>,
+    pub mag_orders: [f32; 2],
+    pub pole_pairs: f32,
+    pub carrier_hz: f32,
+    pub levels: MotorLevels,
+}
+
+/// EV Voice partial ceiling — everything at or above is culled, so high
+/// rotor speeds never alias through the resampler.
+const EV_F_MAX: f32 = 18_000.0;
+/// Taste constants (starting points; Allen's ear is the instrument):
+const EV_GEAR_GAIN: f32 = 0.030;
+const EV_GEAR_H2: f32 = 0.4;
+const EV_MAG_GAIN: f32 = 0.012;
+const EV_INV_GAIN: f32 = 0.006;
+const EV_INV_SIDEBAND: f32 = 0.5;
+
+/// The EV Voice (ADR-0015): additive partials, every frequency and gain a
+/// function of the keys. Reuses the exhaust chain's tail — optional room IR,
+/// AGC leveler, volume/tanh, output LP — so an EV is "recorded" in the same
+/// space as an engine.
+pub struct MotorChain {
+    params: MotorChainParams,
+    dt: f32,
+    /// mesh (2 per stage) + magnetic (2) + carrier (3) oscillator phases.
+    phases: Vec<f32>,
+    conv: Option<Convolver>,
+    lev_peak: f32,
+    lev_gain: f32,
+    out_lp: f32,
+    out_lp2: f32,
+    pub keys: MotorKeys,
+}
+
+impl MotorChain {
+    pub fn new(sim_rate: u32, params: MotorChainParams, ir: Option<&[f32]>) -> Self {
+        let n = params.mesh_orders.len() * 2 + 2 + 3;
+        Self {
+            params,
+            dt: 1.0 / sim_rate as f32,
+            phases: vec![0.0; n],
+            conv: ir.and_then(|ir| Convolver::new(ir, CONV_BLOCK)),
+            lev_peak: 0.0,
+            lev_gain: 1.0,
+            out_lp: 0.0,
+            out_lp2: 0.0,
+            keys: MotorKeys::default(),
+        }
+    }
+
+    pub fn set_levels(&mut self, levels: MotorLevels) {
+        self.params.levels = levels;
+    }
+
+    /// Advance one oscillator and return its contribution, or 0 if culled.
+    fn osc(phase: &mut f32, f: f32, dt: f32) -> f32 {
+        if f <= 20.0 || f >= EV_F_MAX {
+            return 0.0;
+        }
+        *phase = (*phase + f * dt).fract();
+        (std::f32::consts::TAU * *phase).sin()
+    }
+
+    pub fn process(&mut self) -> f32 {
+        let k = self.keys;
+        let lv = self.params.levels;
+        let load = k.torque.abs().min(1.0);
+        let mut y = 0.0f32;
+        let mut i = 0;
+
+        // Gear whine: fundamental + 2nd harmonic per mesh, gain ∝ torque.
+        for &ord in &self.params.mesh_orders {
+            for (mult, lvl) in [(1.0, 1.0), (2.0, EV_GEAR_H2)] {
+                let f = k.rotor_hz * ord * mult;
+                y += Self::osc(&mut self.phases[i], f, self.dt)
+                    * lvl
+                    * lv.gear
+                    * load
+                    * EV_GEAR_GAIN;
+                i += 1;
+            }
+        }
+        // Magnetic whine: dominant force harmonics, grows with speed & load.
+        let spd = (k.rotor_hz / 250.0).min(1.0);
+        for &ord in &self.params.mag_orders {
+            let f = k.rotor_hz * ord;
+            y += Self::osc(&mut self.phases[i], f, self.dt)
+                * lv.magnetic
+                * (0.25 + 0.75 * load)
+                * spd
+                * EV_MAG_GAIN;
+            i += 1;
+        }
+        // Inverter: carrier + sidebands spreading at ±2·f_elec, gain ∝ cmd.
+        let fe = self.params.pole_pairs * k.rotor_hz;
+        for (df, lvl) in [
+            (0.0, 1.0),
+            (2.0 * fe, EV_INV_SIDEBAND),
+            (-2.0 * fe, EV_INV_SIDEBAND),
+        ] {
+            let f = self.params.carrier_hz + df;
+            y += Self::osc(&mut self.phases[i], f, self.dt) * lvl * lv.inverter * k.cmd * EV_INV_GAIN;
+            i += 1;
+        }
+
+        if let Some(conv) = &mut self.conv {
+            let wet = conv.process(y);
+            let mix = lv.convolution.clamp(0.0, 1.0);
+            y = y * (1.0 - mix) + wet * mix;
+        }
+        // Same leveler/limiter/LP tail as the exhaust chain — but bypassed
+        // in true silence so zero keys stay digitally zero (the leveler
+        // would otherwise pump denormals up toward its target).
+        if y == 0.0 && self.lev_peak < 1e-9 {
+            return 0.0;
+        }
+        self.lev_peak *= LEVELER_PEAK_DECAY;
+        if y.abs() > self.lev_peak {
+            self.lev_peak = y.abs();
+        }
+        let target =
+            (LEVELER_TARGET / self.lev_peak.max(1e-9)).clamp(LEVELER_MIN_GAIN, LEVELER_MAX_GAIN);
+        self.lev_gain = 0.9 * self.lev_gain + 0.1 * target;
+        y *= self.lev_gain;
+        y = (y * MASTER * lv.volume).tanh();
+        self.out_lp += (y - self.out_lp) * A_OUT;
+        self.out_lp2 += (self.out_lp - self.out_lp2) * A_OUT;
+        self.out_lp2
+    }
+}
+
 /// Load an impulse response WAV: mono-ized, resampled to `target_rate`,
 /// truncated, and tail-tamed. Real rooms (especially concrete ones) have
 /// high-Q modes that ring for seconds; convolving the engine with that ring
@@ -612,5 +771,77 @@ mod tests {
         rs.process(&input, &mut out);
         let expected = 44100.0;
         assert!((out.len() as f32 - expected).abs() < 10.0, "{}", out.len());
+    }
+
+    fn motor_params() -> MotorChainParams {
+        MotorChainParams {
+            mesh_orders: vec![21.0, 27.0 * 21.0 / 63.0],
+            mag_orders: [6.0, 12.0],
+            pole_pairs: 3.0,
+            carrier_hz: 10_000.0,
+            levels: MotorLevels {
+                volume: 1.0,
+                convolution: 0.0,
+                gear: 1.0,
+                magnetic: 1.0,
+                inverter: 1.0,
+            },
+        }
+    }
+
+    fn drive_motor(chain: &mut MotorChain, keys: MotorKeys, n: usize) -> Vec<f32> {
+        chain.keys = keys;
+        (0..n).map(|_| chain.process()).collect()
+    }
+
+    #[test]
+    fn ev_voice_is_exactly_silent_at_zero_keys() {
+        let mut c = MotorChain::new(48_000, motor_params(), None);
+        let y = drive_motor(&mut c, MotorKeys::default(), 4800);
+        assert!(y.iter().all(|&s| s == 0.0), "zero keys must be digital silence");
+    }
+
+    #[test]
+    fn mesh_line_tracks_speed_and_torque() {
+        // 100 rotor Hz × order 21 = 2100 Hz mesh line under load.
+        let keys = MotorKeys {
+            rotor_hz: 100.0,
+            torque: 0.8,
+            cmd: 0.8,
+        };
+        let mut c = MotorChain::new(48_000, motor_params(), None);
+        let y = drive_motor(&mut c, keys, 9600);
+        let on = goertzel(&y, 2100.0, 48_000.0);
+        let off = goertzel(&y, 2700.0, 48_000.0); // no partial lives here
+        assert!(on > 10.0 * off, "mesh line at 2100 Hz: {on:.2e} vs {off:.2e}");
+
+        // Regen (negative torque) sings the same line — |torque| keys the gain.
+        let regen = MotorKeys {
+            rotor_hz: 100.0,
+            torque: -0.8,
+            cmd: 0.8,
+        };
+        let mut c2 = MotorChain::new(48_000, motor_params(), None);
+        let y2 = drive_motor(&mut c2, regen, 9600);
+        assert!(goertzel(&y2, 2100.0, 48_000.0) > 10.0 * off, "regen voice");
+    }
+
+    #[test]
+    fn partials_above_nyquist_guard_are_culled() {
+        // 1000 rotor Hz × 21 = 21 kHz ≥ the 18 kHz cull: with only the mesh
+        // layer active, nothing may sound (no fold-back through the guard).
+        let mut p = motor_params();
+        p.levels.magnetic = 0.0;
+        p.levels.inverter = 0.0;
+        p.mesh_orders = vec![21.0];
+        let keys = MotorKeys {
+            rotor_hz: 1000.0,
+            torque: 1.0,
+            cmd: 0.0,
+        };
+        let mut c = MotorChain::new(48_000, p, None);
+        let y = drive_motor(&mut c, keys, 9600);
+        let rms = (y.iter().map(|s| s * s).sum::<f32>() / y.len() as f32).sqrt();
+        assert!(rms < 1e-4, "culled partial must not sound: rms {rms:.2e}");
     }
 }
